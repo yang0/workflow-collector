@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pkg from 'file:///E:/projectHome/media-cli/grok/cli/node_modules/playwright-core/index.js';
 const { chromium } = pkg;
-import { updateWorkflowsIndex } from './update_workflows_index.mjs';
+import { updateWorkflowsIndex } from 'file:///G:/x-expert/tools/update_workflows_index.mjs';
 
 const CDP_URL = 'http://127.0.0.1:9221';
 const WORKFLOWS_DIR = 'G:/x-expert/workflows-doc';
@@ -332,9 +332,10 @@ async function downloadSingleArticle(page, candidate, downloadedIds) {
 function assembleRawMarkdown(data, nextId, categoryName) {
   const { rawTitle, author, handle, sourceUrl, topCover, language, blocks, authorComments } = data;
 
+  // 完整保留真实标题，仅清洗换行与多余空格，严禁截断
   let refinedTitle = rawTitle.replace(/[\r\n]+/g, ' ').trim();
-  if (refinedTitle.length > 30 || refinedTitle.startsWith('http')) {
-    refinedTitle = `${refinedTitle.slice(0, 26)}...`;
+  if (refinedTitle.startsWith('http')) {
+    refinedTitle = 'AI 工作流实战指南';
   }
 
   const mdLines = [];
