@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFile, execSync } from 'node:child_process';
 import pkg from 'file:///E:/projectHome/media-cli/grok/cli/node_modules/playwright-core/index.js';
 const { chromium } = pkg;
 
@@ -51,12 +52,94 @@ export function getExistingDatabaseIds() {
 }
 
 /**
- * 从单次 Grok 交互中提取结构化条目（标题、简介、URL）
+ * 从 X 个人书签采集候选
+ */
+export function collectBookmarksCandidates(existingSet) {
+  console.log('\n🔖 [书签采集] 正在通过 twitter-cli 读取个人书签与文件夹...');
+  const candidates = [];
+  const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+
+  // 1. 尝试拉取书签文件夹列表
+  let folderIds = ['2067229774653899022']; // 默认包含 "x 增长"
+  try {
+    const out = execSync('twitter bookmarks folders --json', { env, encoding: 'utf-8', timeout: 30000 });
+    const s = out.indexOf('{');
+    const e = out.lastIndexOf('}');
+    if (s !== -1 && e !== -1) {
+      const parsed = JSON.parse(out.slice(s, e + 1));
+      if (parsed.data && Array.isArray(parsed.data)) {
+        const growthFolder = parsed.data.find(f => f.name.includes('增长') || f.name.includes('Growth'));
+        if (growthFolder) folderIds = [growthFolder.id];
+      }
+    }
+  } catch (e) {
+    console.warn('⚠️ 读取书签文件夹列表提示:', e.message);
+  }
+
+  // 2. 拉取指定文件夹中的书签
+  for (const fid of folderIds) {
+    try {
+      console.log(`  ↪️ 正在扫描书签文件夹 ID: ${fid}...`);
+      const out = execSync(`twitter bookmarks folders ${fid} -n 100 --json`, { env, encoding: 'utf-8', timeout: 45000 });
+      const s = out.indexOf('{');
+      const e = out.lastIndexOf('}');
+      if (s !== -1 && e !== -1) {
+        const parsed = JSON.parse(out.slice(s, e + 1));
+        const tweets = parsed.data || [];
+        for (const t of tweets) {
+          const tweetId = t.id;
+          const urls = t.urls || [];
+          const text = t.text || '';
+          
+          let targetUrl = t.url || `https://x.com/i/status/${tweetId}`;
+          let isArticle = false;
+          for (const u of urls) {
+            if (u.includes('article')) {
+              targetUrl = u;
+              isArticle = true;
+              break;
+            }
+          }
+
+          const tidM = targetUrl.match(/(?:article|status)\/(\d+)/);
+          const entityId = tidM ? tidM[1] : tweetId;
+
+          if (existingSet.has(targetUrl) || existingSet.has(entityId) || existingSet.has(tweetId)) {
+            continue;
+          }
+
+          let category = 'monetize';
+          if (/视频|制片|运镜|画|Logo|动画|剪辑|视觉/i.test(text)) category = 'create';
+          else if (/Agent|工作流|知识库|本地部署|Ollama|Prompt/i.test(text)) category = 'agent';
+
+          candidates.push({
+            url: targetUrl,
+            tweet_url: `https://x.com/i/status/${tweetId}`,
+            title: t.articleTitle || text.split('\n')[0].slice(0, 100),
+            author: `${t.author?.name || 'Creator'} (@${t.author?.screenName || 'user'})`,
+            category,
+            lang: t.lang === 'en' ? 'en' : 'zh',
+            source: 'bookmark',
+            views: t.metrics?.views || 0,
+            bookmarks: t.metrics?.bookmarks || 0,
+            likes: t.metrics?.likes || 0
+          });
+        }
+      }
+    } catch (e) {
+      console.warn(`⚠️ 扫描书签文件夹 ${fid} 异常:`, e.message);
+    }
+  }
+
+  console.log(`✅ [书签采集完毕] 发现 ${candidates.length} 条未收录的高价值书签候选！`);
+  return candidates;
+}
+
+/**
+ * Grok 单矩阵检索
  */
 async function queryGrokSingle(page, promptItem) {
   console.log(`\n🤖 [Grok 检索] 正在检索: [${promptItem.langName} × ${promptItem.catName}]`);
-  console.log(`💬 提示词: ${promptItem.prompt}`);
-
   await page.goto('https://x.com/i/grok', { waitUntil: 'domcontentloaded', timeout: 35000 });
   await page.waitForTimeout(3000);
 
@@ -66,165 +149,125 @@ async function queryGrokSingle(page, promptItem) {
   await page.waitForTimeout(500);
 
   await page.keyboard.insertText(promptItem.prompt);
-  await page.waitForTimeout(1000);
+  await page.waitForTimeout(800);
   await page.keyboard.press('Enter');
 
-  console.log('⏳ 提示词已发送，等待 Grok 深度搜索与完整输出（最长 55s）...');
-
   let waited = 0;
-  while (waited < 55000) {
+  while (waited < 50000) {
     await page.waitForTimeout(4000);
     waited += 4000;
 
     const isThinking = await page.evaluate(() => {
       const text = document.body.innerText || '';
-      return text.includes('思考中') || text.includes('Thinking') || text.includes('努力思考') || text.includes('在 X 上搜索');
+      return text.includes('思考中') || text.includes('Thinking') || text.includes('在 X 上搜索');
     });
+    const linksCount = await page.evaluate(() => document.querySelectorAll('a[href*="/article/"], a[href*="/status/"]').length);
 
-    const linksCount = await page.evaluate(() => {
-      return document.querySelectorAll('a[href*="/article/"], a[href*="/status/"]').length;
-    });
-
-    process.stdout.write(`\r  [已等待 ${waited / 1000}s] 思考中: ${isThinking} | 发现 X 链接数: ${linksCount}`);
-
-    if (!isThinking && waited >= 15000 && (linksCount > 0 || waited >= 45000)) {
-      console.log('\n✓ Grok 生成完毕！');
+    if (!isThinking && waited >= 15000 && (linksCount > 0 || waited >= 40000)) {
       break;
     }
   }
 
-  // 结构化提取 Grok 最后一轮回复中的全部推荐条目
   const rawItems = await page.evaluate(() => {
     const text = document.body.innerText || '';
     const allLinks = Array.from(document.querySelectorAll('a')).map(a => ({
       href: a.href,
-      text: (a.innerText || '').trim()
-    }));
+      text: a.innerText.trim(),
+    })).filter(a => a.href.includes('/article/') || a.href.includes('/status/'));
 
-    // 匹配所有 x.com article 与 status 链接
-    const articleMatches = text.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/g) || [];
-    const statusMatches = text.match(/https:\/\/x\.com\/[a-zA-Z0-9_]+\/status\/(\d+)/g) || [];
-
-    const domMatches = allLinks.map(l => {
-      const art = l.href.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/);
-      if (art) return { url: art[0], text: l.text };
-      const st = l.href.match(/https:\/\/x\.com\/[a-zA-Z0-9_]+\/status\/(\d+)/);
-      if (st) return { url: st[0], text: l.text };
-      return null;
-    }).filter(Boolean);
-
-    const urlsMap = new Map();
-    for (const m of domMatches) {
-      if (!urlsMap.has(m.url)) urlsMap.set(m.url, m.text);
-    }
-    for (const u of [...articleMatches, ...statusMatches]) {
-      if (!urlsMap.has(u)) urlsMap.set(u, '');
-    }
-
-    const validUrls = Array.from(urlsMap.entries())
-      .filter(([u]) => !u.includes('/i/grok') && !u.includes('/home') && !u.includes('/explore'))
-      .map(([url, linkText]) => ({ url, linkText }));
-
-    return {
-      fullText: text.slice(-4000), // 最近的 Grok 回复文本
-      validUrls
-    };
+    return { fullText: text, links: allLinks };
   });
 
   return rawItems;
 }
 
 /**
- * 节点一主入口：全量 6 矩阵链接采集与去重
+ * 节点 1 总入口：多源采集与排重
  */
-export async function runStage1LinkCollection() {
+export async function runStage1CollectLinks(options = {}) {
+  const { grok = true, bookmarks = true, lang, category, dryRun = false } = options;
+
   console.log('====================================================');
-  console.log('📌 [工作节点 1] X 工作流链接采集与排重系统启动');
-  console.log(`📋 计划检索 6 大矩阵（中/英/日 × 创作/变现）`);
+  console.log('🔍 [节点 1] 全网工作流链接采集与全域排重系统');
   console.log('====================================================');
 
   const { existingSet, existingUrls } = getExistingDatabaseIds();
-  console.log(`✓ 现有知识库已收录: ${existingUrls.length} 篇长文（全量 ID 集合: ${existingSet.size} 个）`);
+  console.log(`✓ 现有知识库已收录 ${existingUrls.length} 篇工作流文档（自动排重保护已开启）`);
 
-  const browser = await chromium.connectOverCDP(CDP_URL);
-  const context = browser.contexts()[0] || await browser.newContext();
-  const page = await context.newPage();
+  let allCandidates = [];
 
-  const allDiscovered = [];
-  const sessionUrlSet = new Set();
-
-  try {
-    for (let i = 0; i < PROMPT_MATRIX.length; i++) {
-      const matrixItem = PROMPT_MATRIX[i];
-      console.log(`\n▶ [${i + 1}/6] 执行矩阵: ${matrixItem.langName} × ${matrixItem.catName}`);
-
-      const result = await queryGrokSingle(page, matrixItem);
-      const urls = result.validUrls || [];
-
-      console.log(`  🔍 原始提取到 ${urls.length} 个候选链接`);
-
-      for (const item of urls) {
-        const u = item.url;
-        const idMatch = u.match(/(?:article|status)\/(\d+)/);
-        const entityId = idMatch ? idMatch[1] : u;
-
-        const isHistoricalDuplicate = existingSet.has(u) || existingSet.has(entityId);
-        const isSessionDuplicate = sessionUrlSet.has(u) || sessionUrlSet.has(entityId);
-
-        sessionUrlSet.add(u);
-        sessionUrlSet.add(entityId);
-
-        allDiscovered.push({
-          matrixId: matrixItem.id,
-          lang: matrixItem.langName,
-          category: matrixItem.catName,
-          url: u,
-          id: entityId,
-          linkText: item.linkText,
-          isDuplicate: isHistoricalDuplicate || isSessionDuplicate,
-          duplicateReason: isHistoricalDuplicate ? '已在知识库中' : (isSessionDuplicate ? '批次内重复' : null),
-          status: (isHistoricalDuplicate || isSessionDuplicate) ? 'SKIPPED' : 'READY_TO_DOWNLOAD'
-        });
-      }
-    }
-  } finally {
-    await page.close();
+  // 1. 书签采集
+  if (bookmarks) {
+    const bookmarkCandidates = collectBookmarksCandidates(existingSet);
+    allCandidates.push(...bookmarkCandidates);
   }
 
-  // 汇总去重结果
-  const cleanFreshCandidates = allDiscovered.filter(item => item.status === 'READY_TO_DOWNLOAD');
+  // 2. Grok 矩阵采集
+  if (grok) {
+    let promptsToRun = PROMPT_MATRIX;
+    if (lang) promptsToRun = promptsToRun.filter(p => p.lang === lang);
+    if (category) promptsToRun = promptsToRun.filter(p => p.category === category);
 
-  // 保存到暂存区供节点 2 下载消费
-  const stagingPayload = {
-    generated_at: new Date().toISOString(),
-    total_scanned: allDiscovered.length,
-    fresh_count: cleanFreshCandidates.length,
-    skipped_count: allDiscovered.length - cleanFreshCandidates.length,
-    candidates: cleanFreshCandidates,
-    all_records: allDiscovered
-  };
+    console.log(`\n🌐 准备执行 Grok 检索矩阵，共 ${promptsToRun.length} 组...`);
+    try {
+      const browser = await chromium.connectOverCDP(CDP_URL);
+      const context = browser.contexts()[0];
+      const page = await context.newPage();
 
-  fs.writeFileSync(STAGE1_OUTPUT_FILE, JSON.stringify(stagingPayload, null, 2), 'utf8');
-  console.log(`\n💾 [暂存成功] 已生成待下载候选链接清单: ${STAGE1_OUTPUT_FILE}`);
+      try {
+        for (const p of promptsToRun) {
+          const res = await queryGrokSingle(page, p);
+          for (const l of res.links) {
+            const url = l.href;
+            const idM = url.match(/(?:article|status)\/(\d+)/);
+            const id = idM ? idM[1] : url;
 
-  console.log('\n====================================================');
-  console.log(`🎉 [节点 1 采集完成] 共扫描 ${allDiscovered.length} 条链接，排重后全新待下载: ${cleanFreshCandidates.length} 篇`);
-  console.log('====================================================');
+            if (existingSet.has(url) || existingSet.has(id)) continue;
 
-  console.log('\n📋 【全新待下载工作流长文清单】：');
-  cleanFreshCandidates.forEach((c, idx) => {
-    console.log(`  ${idx + 1}. [${c.lang} | ${c.category}] ${c.linkText || c.url}`);
-    console.log(`     🔗 链接: ${c.url}`);
-  });
+            allCandidates.push({
+              url,
+              tweet_url: url,
+              title: l.text || 'Grok 推荐实战工作流',
+              author: 'Grok 推荐',
+              category: p.category,
+              lang: p.lang,
+              source: 'grok',
+              views: 0,
+              bookmarks: 0,
+              likes: 0
+            });
+          }
+          await page.waitForTimeout(2000);
+        }
+      } finally {
+        await page.close();
+      }
+    } catch (e) {
+      console.warn('⚠️ Grok CDP 检索异常 (请确保 Chrome 9221 已启动):', e.message);
+    }
+  }
 
-  return stagingPayload;
+  // 3. 多源去重
+  const dedupedMap = new Map();
+  for (const c of allCandidates) {
+    const idM = c.url.match(/(?:article|status)\/(\d+)/);
+    const key = idM ? idM[1] : c.url;
+    if (!existingSet.has(key) && !dedupedMap.has(key)) {
+      dedupedMap.set(key, c);
+    }
+  }
+
+  const finalCandidates = Array.from(dedupedMap.values());
+  console.log(`\n📊 [排重完毕] 共计发现 ${finalCandidates.length} 条全新候选链接（已剔除已有库与成对重复）`);
+
+  if (!dryRun) {
+    fs.writeFileSync(STAGE1_OUTPUT_FILE, JSON.stringify(finalCandidates, null, 2), 'utf8');
+    console.log(`💾 [暂存成功] 候选清单已写入: ${STAGE1_OUTPUT_FILE}`);
+  }
+
+  return finalCandidates;
 }
 
 if (process.argv[1]?.endsWith('stage1_collect_links.mjs')) {
-  runStage1LinkCollection()
-    .then(() => process.exit(0))
-    .catch((err) => {
-      console.error('Fatal error in stage 1:', err);
-      process.exit(1);
-    });
+  runStage1CollectLinks().catch(console.error);
 }

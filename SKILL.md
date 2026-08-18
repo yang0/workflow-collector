@@ -1,9 +1,8 @@
 ---
 name: workflow-collector
 description: >-
-  用于自动化检索、采集与精翻 X (Twitter) 上的高质量长文工作流。支持向 Grok 自动化发送 6 组检索矩阵（中文/英文/日文 × 创作/变现），
-  自动排重已有库，提取全视觉媒体（封面图、视频海报、推文卡片、分秒脚本代码块），并结合 baoyu-translate 进行出版级汉化落盘与双索引维护。
-version: 1.0.0
+  自媒体与一人公司高质量工作流总控生产引擎。串联四大独立节点：1. 链接采集去重（Grok 6 组检索矩阵 + X 个人书签全量排重）；2. 文章串行高保真下载（18 阶 DOM 滚动加载、评论区干货提取、100% 完整原标题）；3. Baoyu 出版级精翻；4. 实战报告生成（4 维格式）与双索引自适应同步。
+version: 2.0.0
 metadata:
   openclaw:
     homepage: https://github.com/yang0/workflow-collector
@@ -13,38 +12,79 @@ metadata:
         - bun
 ---
 
-# Workflow Collector (工作流采集与精翻 Skill)
+# Workflow Collector (工作流自动化总控生产 Skill)
 
-自动化采集 X（Twitter）高质量长文工作流并结合 `baoyu-translate` 汉化入库的一体化 Skill。
+专为自媒体增长与一人公司打造的工作流采集、清洗、精翻与报告生成总控流水线。
 
-## 核心功能与工作流程
+---
 
-1. **Grok 6 组检索矩阵轮询**：
-   - 自动向 Grok CDP 发送 6 次深度检索：
-     - 中文区 × 创作 (`x=中文, y=创作`)
-     - 中文区 × 变现 (`x=中文, y=变现`)
-     - 英文区 × 创作 (`x=英文, y=创作`)
-     - 英文区 × 变现 (`x=英文, y=变现`)
-     - 日文区 × 创作 (`x=日文, y=创作`)
-     - 日文区 × 变现 (`x=日文, y=变现`)
-2. **严密排重**：比对 `workflows-doc/` 历史文档库，已有链接自动跳过；
-3. **视觉保真提取**：
-   - 提取文章顶部宽幅封面；
-   - 提取嵌入推文中的 4K 视频演示封面帧（`amplify_video_thumb`）并生成点击播放直达链接；
-   - 模拟点击 `Show more` 展开数千字符的完整提示词；
-   - 自动转义 `<sound effects>` 等音频语法标签，防止 HTML 解析瘫痪；
-4. **Baoyu 出版级精翻**：对英文、日文长文调用 `baoyu-translate` 翻译方法论，去除翻译腔，保留 100% 媒体与提示词；
-5. **分类双索引自适应维护**：自动归类并刷新 `workflows-doc/INDEX.md` 与 `workflows-doc/LATEST_100.md`。
+## 🏗️ 4 大核心工作节点
 
-## CLI 命令速查
-
-```bash
-# 全量执行 6 组矩阵检索、排重抓取与翻译
-node scripts/collector.mjs --all
-
-# 指定单组语言与赛道测试
-node scripts/collector.mjs --lang en --type create
-
-# 仅测试 Grok 检索返回链接（不抓取正文）
-node scripts/collector.mjs --dry-run
+```text
+┌─────────────────────────────────────────────────────────────┐
+│ 1. 链接采集与去重 (Grok 6 组矩阵 + X 书签 -> 过滤已有 84+ 篇) │
+└──────────────────────────────┬──────────────────────────────┘
+                               │
+                               ▼
+┌─────────────────────────────────────────────────────────────┐
+│ 2. 文章串行高保真下载 (18 阶 DOM 滚动 + 评论区提取 + 无截断标题)  │
+└──────────────────────────────┬──────────────────────────────┘
+                               │
+                               ▼
+┌─────────────────────────────────────────────────────────────┐
+│ 3. Baoyu 出版级精翻 (无机翻腔、100% 代码/Prompt 与高清配图保留) │
+└──────────────────────────────┬──────────────────────────────┘
+                               │
+                               ▼
+┌─────────────────────────────────────────────────────────────┐
+│ 4. 实战报告生成 (4 维读者与流程) + 双索引自动同步 (INDEX/LATEST) │
+└─────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## ⚡ 核心命令速查
+
+| 功能用途 | CLI 命令 | 说明 |
+|---|---|---|
+| **全量串行运行 4 大节点** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --all` | 自动完成采集 ➔ 下载 ➔ 精翻 ➔ 出报告全闭环 |
+| **仅执行节点 1（采集与去重）** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --stage 1` | 扫描 Grok 与 X 书签并暂存去重链接 |
+| **仅执行节点 2（串行下载）** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --stage 2` | 读取暂存链接逐篇高保真下载入库 |
+| **仅执行节点 3（Baoyu 精翻）** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --stage 3` | 自动扫描未审外文长文并转为出版级译文 |
+| **仅执行节点 4（出报告与更新索引）** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --stage 4` | 更新 `INDEX.md`、`LATEST_100.md` 与今日报告 |
+| **仅采集个人书签** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --stage 1 --bookmarks-only` | 仅读取并排重 X 个人书签分类 |
+| **仅采集 Grok 检索矩阵** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --stage 1 --grok-only` | 仅调度 Grok 6 组检索矩阵 |
+| **测试模式（不写盘）** | `node E:/projectHome/workflow-collector/scripts/collector.mjs --dry-run` | 仅打印采集诊断与排重数据 |
+
+---
+
+## 📋 阶段详细规范
+
+### 1. 链接采集去重（Stage 1）
+- **数据源**：
+  - Grok 6 组检索矩阵（中/英/日 × 创作/变现）；
+  - X 个人书签（`twitter bookmarks` + `twitter bookmarks folders` 重点分类）；
+- **排重机制**：
+  - 自动读取 `workflows-doc/articles/`（`wf-01` ~ `wf-84+`）全部历史文档；
+  - 比对 URL、Article ID、Status ID，识别成对重复并输出 `staged_candidates.json`。
+
+### 2. 串行下载（Stage 2）
+- **浏览器自动化 (Chrome CDP 9221)**：
+  - 严格单线程串行模式，防止并发触发风控；
+  - 瞬时 evaluate 展开全部“显示原文”、“显示更多”、“显示此主题”；
+  - 18 阶渐进式滚动加载，触发全部虚拟 DOM；
+  - 提取作者在评论区的核心干货补充；
+  - **严禁标题截断**：100% 保持完整未截断标题。
+
+### 3. 出版级精翻（Stage 3）
+- 遵循 Baoyu 精翻标准：逐段饱满厚度，消除机翻腔；
+- 100% 保留所有代码块、Prompt、视频演示与高清配图；
+- 统一更新文档状态与元数据。
+
+### 4. 报告生成与索引维护（Stage 4）
+- 自动更新分类全量索引 `workflows-doc/INDEX.md` 与最新 100 篇动态索引 `workflows-doc/LATEST_100.md`；
+- 统一生成 4 维格式的《今日入库工作流实战报告》落盘至 `today/workflow-daily-report.md`：
+  - `🎯 目标读者`
+  - `💡 解决痛点`
+  - `📦 输出结果`
+  - `🛠️ 核心实操流程（列表）`。

@@ -53,14 +53,14 @@ function getDownloadedEntityIds() {
 }
 
 /**
- * 串行下载单篇长文
+ * 串行下载单篇长文或实战 Thread
  */
 async function downloadSingleArticle(page, candidate, downloadedIds) {
   const targetUrl = candidate.url;
   console.log(`\n📥 [串行下载] 正在抓取: ${targetUrl} [${candidate.lang} | ${candidate.category}]`);
 
   await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
-  await page.waitForTimeout(4000);
+  await page.waitForTimeout(3000);
 
   // 1. 防御重定向与无效页
   const pageUrl = page.url();
@@ -69,9 +69,11 @@ async function downloadSingleArticle(page, candidate, downloadedIds) {
     return null;
   }
 
-  // 2. 如果是 status 页面，检查是否跳转至 article
+  // 2. 如果是 status 页面，检查是否嵌入了 article 链接
   let currentUrl = targetUrl;
-  if (targetUrl.includes('/status/')) {
+  let isDirectArticle = targetUrl.includes('/article/');
+
+  if (!isDirectArticle && targetUrl.includes('/status/')) {
     const articleLink = await page.evaluate(() => {
       const a = document.querySelector('a[href*="/article/"]');
       return a ? a.href : null;
@@ -84,46 +86,50 @@ async function downloadSingleArticle(page, candidate, downloadedIds) {
       }
       console.log(`↪️ 发现嵌入长文链接，跳转至长文详情页: ${articleLink}`);
       await page.goto(articleLink, { waitUntil: 'domcontentloaded', timeout: 35000 });
-      await page.waitForTimeout(4000);
+      await page.waitForTimeout(3000);
       currentUrl = articleLink;
+      isDirectArticle = true;
     }
   }
 
-  // 3. 点击“显示原文”
-  try {
-    const origBtn = page.locator('button:has-text("显示原文"), span:has-text("显示原文")').first();
-    if (await origBtn.count() > 0) {
-      await origBtn.click();
-      await page.waitForTimeout(1000);
-    }
-  } catch (e) {}
-
-  // 4. 18 阶渐进式滚动加载全量 DOM
-  for (let s = 0; s < 18; s++) {
-    await page.evaluate(() => window.scrollBy(0, 1200));
-    await page.waitForTimeout(300);
-  }
-  await page.evaluate(() => window.scrollTo(0, 0));
+  // 3. 点击“显示原文”与展开全部“显示更多”
+  await page.evaluate(() => {
+    try {
+      const candidates = Array.from(document.querySelectorAll('button, span, div'));
+      for (const el of candidates) {
+        const t = (el.innerText || '').trim();
+        if (t === '显示原文' || t === '显示更多' || t === 'Show more' || t === 'Show this thread' || t === '显示此主题') {
+          el.click();
+        }
+      }
+    } catch(e) {}
+  });
   await page.waitForTimeout(1000);
 
-  // 5. 展开推文中的“显示更多”
-  try {
-    const showMoreBtns = page.locator('button:has-text("显示更多"), span:has-text("显示更多"), button:has-text("Show more"), span:has-text("Show more")');
-    const count = await showMoreBtns.count();
-    for (let i = 0; i < count; i++) {
-      await showMoreBtns.nth(i).click().catch(() => {});
-    }
-    if (count > 0) await page.waitForTimeout(1500);
-  } catch (e) {}
+  // 4. 18 阶渐进式滚动加载全量 DOM
+  for (let s = 0; s < 12; s++) {
+    await page.evaluate(() => window.scrollBy(0, 1200));
+    await page.waitForTimeout(150);
+  }
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForTimeout(500);
 
-  // 6. 提取 DOM
-  const parsed = await page.evaluate(() => {
+  // 5. 提取 DOM
+  const parsed = await page.evaluate((fallbackTitle) => {
     try {
       const titleEl = document.querySelector('[data-testid="twitter-article-title"]');
-      let rawTitle = titleEl ? titleEl.innerText.trim() : document.title.replace(/ \/ X$/, '').trim();
+      let rawTitle = titleEl ? titleEl.innerText.trim() : '';
 
-      if (rawTitle === '探索' || rawTitle === '主页' || rawTitle === 'Explore') {
-        return { isExploreRedirect: true };
+      // 如果是 status 推文，提取首推第一行作为标题
+      if (!rawTitle) {
+        const firstTweetTextEl = document.querySelector('[data-testid="tweetText"]');
+        if (firstTweetTextEl) {
+          const txt = firstTweetTextEl.innerText.trim();
+          rawTitle = txt.split('\n')[0].replace(/[#@]/g, '').trim();
+        }
+      }
+      if (!rawTitle || rawTitle.includes('探索') || rawTitle.includes('Explore') || rawTitle.startsWith('(1)')) {
+        rawTitle = fallbackTitle || document.title.replace(/ \/ X$/, '').replace(/^\(\d+\)\s*/, '').trim();
       }
 
       const userEl = document.querySelector('[data-testid="User-Name"]');
@@ -183,89 +189,73 @@ async function downloadSingleArticle(page, candidate, downloadedIds) {
 
       const editor = document.querySelector('[data-contents="true"]');
       const blocks = [];
-      const container = editor || document.querySelector('article') || document.body;
-      const children = Array.from(container.children);
 
-      for (let i = 0; i < children.length; i++) {
-        const el = children[i];
-        const tag = el.tagName;
-        const className = el.className || '';
-        const rawText = (el.innerText || '').trim();
+      if (editor) {
+        // Article 长文模式
+        const children = Array.from(editor.children);
+        for (let i = 0; i < children.length; i++) {
+          const el = children[i];
+          const tag = el.tagName;
+          const className = el.className || '';
+          const rawText = (el.innerText || '').trim();
 
-        const isDivider = !!el.querySelector('[role="separator"]') || className.includes('divider');
-        const isH1 = className.includes('header-one') || tag === 'H1' || !!el.querySelector('h1');
-        const isH2 = className.includes('header-two') || tag === 'H2' || !!el.querySelector('h2');
-        const isH3 = className.includes('header-three') || tag === 'H3' || !!el.querySelector('h3');
+          const isDivider = !!el.querySelector('[role="separator"]') || className.includes('divider');
+          const isH1 = className.includes('header-one') || tag === 'H1' || !!el.querySelector('h1');
+          const isH2 = className.includes('header-two') || tag === 'H2' || !!el.querySelector('h2');
+          const isH3 = className.includes('header-three') || tag === 'H3' || !!el.querySelector('h3');
 
-        const isUl = tag === 'UL' || className.includes('unorderedListItem') || className.includes('public-DraftStyleDefault-ul');
-        const isOl = tag === 'OL' || className.includes('orderedListItem') || className.includes('public-DraftStyleDefault-ol');
-        let listItems = [];
-        if (isUl || isOl) {
-          const liElements = Array.from(el.querySelectorAll('li'));
-          listItems = liElements.map(li => getFormattedMarkdown(li).trim().replace(/\s+/g, ' ')).filter(Boolean);
-        }
-
-        const tweetEl = el.querySelector('[data-testid="tweet"]') || (el.querySelector('a[href*="/status/"]') && (el.querySelector('[data-testid="tweetText"]') || className.includes('section') || tag === 'SECTION'));
-        let tweetData = null;
-
-        const allImgTags = Array.from(el.querySelectorAll('img')).map(img => img.src).filter(Boolean);
-        const bgElements = Array.from(el.querySelectorAll('[style*="background-image"], [style*="url("]'));
-        const bgUrls = bgElements.map(bgEl => {
-          const s = bgEl.getAttribute('style') || '';
-          const m = s.match(/url\(["']?(https:\/\/pbs\.twimg\.com\/[^"']+)["']?\)/);
-          return m ? m[1] : null;
-        }).filter(Boolean);
-
-        const videoTags = Array.from(el.querySelectorAll('video'));
-        const videoPosters = videoTags.map(v => v.poster).filter(Boolean);
-        const allMedia = [...new Set([...allImgTags, ...bgUrls, ...videoPosters])].filter(url => 
-          !url.includes('profile_images') && !url.includes('emoji') && !url.includes('svg') && !url.includes('name=240x240') && !url.includes('name=360x360')
-        );
-
-        if (tweetEl) {
-          const tweetUserEl = el.querySelector('[data-testid="User-Name"]');
-          const tweetTextEl = el.querySelector('[data-testid="tweetText"]');
-          const timeEl = el.querySelector('time');
-          const statusLinkEl = Array.from(el.querySelectorAll('a')).find(a => a.href.includes('/status/'));
-
-          let tweetText = tweetTextEl ? tweetTextEl.innerText.trim() : '';
-          let tAuthor = 'Creator';
-          let tHandle = '';
-          if (tweetUserEl) {
-            const rawU = tweetUserEl.innerText.split('\n');
-            tAuthor = rawU[0] || 'Creator';
-            tHandle = rawU.find(s => s.startsWith('@')) || '';
+          const isUl = tag === 'UL' || className.includes('unorderedListItem') || className.includes('public-DraftStyleDefault-ul');
+          const isOl = tag === 'OL' || className.includes('orderedListItem') || className.includes('public-DraftStyleDefault-ol');
+          let listItems = [];
+          if (isUl || isOl) {
+            const liElements = Array.from(el.querySelectorAll('li'));
+            listItems = liElements.map(li => getFormattedMarkdown(li).trim().replace(/\s+/g, ' ')).filter(Boolean);
           }
 
-          tweetData = {
-            author: tAuthor,
-            handle: tHandle,
-            text: tweetText,
-            url: statusLinkEl ? statusLinkEl.href : '',
-            time: timeEl ? (timeEl.getAttribute('datetime') || timeEl.innerText.trim()).split('T')[0] : '',
-            media: allMedia
-          };
+          const allImgTags = Array.from(el.querySelectorAll('img')).map(img => img.src).filter(Boolean);
+          const videoTags = Array.from(el.querySelectorAll('video'));
+          const videoPosters = videoTags.map(v => v.poster).filter(Boolean);
+          const allMedia = [...new Set([...allImgTags, ...videoPosters])].filter(url => 
+            !url.includes('profile_images') && !url.includes('emoji') && !url.includes('svg')
+          );
+
+          blocks.push({
+            isDivider, isH1, isH2, isH3, isUl, isOl, listItems,
+            isPlainMedia: allMedia.length > 0,
+            media: allMedia,
+            rawText,
+            formattedText: getFormattedMarkdown(el).trim()
+          });
         }
+      } else {
+        // Thread / 推文流模式
+        const articles = Array.from(document.querySelectorAll('article'));
+        const cleanHandle = handle.replace(/^@/, '').toLowerCase();
 
-        const formattedText = getFormattedMarkdown(el).trim();
-        const isNumberedSubhead = /^\d+\.\s+[A-Z\u4e00-\u9fa5\u3040-\u30ff]/.test(rawText) && rawText.length < 80;
-        const isPromptBlock = rawText.startsWith('Main subject:') || rawText.startsWith('Location:') || rawText.startsWith('Visual Style:') || rawText.startsWith('[0-8s]') || rawText.startsWith('Edit @Video') || rawText.startsWith('@Image 1');
+        for (const art of articles) {
+          const uHead = art.querySelector('[data-testid="User-Name"]');
+          const tTextEl = art.querySelector('[data-testid="tweetText"]');
+          if (!tTextEl) continue;
 
-        blocks.push({
-          index: i,
-          tag,
-          isDivider,
-          isH1, isH2, isH3,
-          isUl, isOl, listItems,
-          isNumberedSubhead,
-          isPromptBlock,
-          isTweet: !!tweetData,
-          tweetData,
-          isPlainMedia: !tweetData && allMedia.length > 0,
-          media: allMedia,
-          rawText,
-          formattedText
-        });
+          let isAuthor = true;
+          if (cleanHandle && uHead) {
+            isAuthor = (uHead.innerText || '').toLowerCase().includes(cleanHandle);
+          }
+
+          if (isAuthor) {
+            const rawText = tTextEl.innerText.trim();
+            const imgs = Array.from(art.querySelectorAll('img[src*="pbs.twimg.com/media/"]')).map(img => img.src);
+            const videos = Array.from(art.querySelectorAll('video')).map(v => v.poster).filter(Boolean);
+            const media = [...new Set([...imgs, ...videos])];
+
+            blocks.push({
+              isThreadNode: true,
+              rawText,
+              formattedText: getFormattedMarkdown(tTextEl).trim(),
+              media
+            });
+          }
+        }
       }
 
       // 提取作者在评论区的干货补充
@@ -298,61 +288,53 @@ async function downloadSingleArticle(page, candidate, downloadedIds) {
     } catch(e) {
       return { error: e.message };
     }
-  });
+  }, candidate.title);
 
-  if (parsed.isExploreRedirect || !parsed.blocks || parsed.blocks.length < 2) {
-    console.warn(`⚠️ [跳过无效/截断页面] 页面内容异常: ${targetUrl}`);
+  if (!parsed || parsed.error || parsed.isExploreRedirect) {
+    console.warn(`⚠️ [解析失败] 页面未包含有效内容:`, parsed?.error || '探索重定向');
     return null;
   }
 
-  // 判断语言
-  let sampleText = (parsed.blocks || []).map(b => b.rawText).join(' ');
-  const zhCount = (sampleText.match(/[\u4e00-\u9fa5]/g) || []).length;
-  const jaCount = (sampleText.match(/[\u3040-\u30ff]/g) || []).length;
-  
-  let language = '英文';
-  if (jaCount > 30) language = '日文';
-  else if (zhCount > 100) language = '中文';
+  // 语言判定
+  const fullRaw = parsed.blocks.map(b => b.rawText).join(' ');
+  const hasChinese = /[\u4e00-\u9fa5]/.test(fullRaw);
+  const hasJapanese = /[\u3040-\u30ff]/.test(fullRaw);
+  let detectedLang = '中文';
+  if (candidate.lang === 'ja' || hasJapanese) detectedLang = '日文';
+  else if (candidate.lang === 'en' || (!hasChinese && !hasJapanese && fullRaw.length > 50)) detectedLang = '英文';
 
   return {
-    rawTitle: parsed.rawTitle,
-    author: parsed.author,
-    handle: parsed.handle,
+    ...parsed,
     sourceUrl: currentUrl,
-    topCover: parsed.topCover,
-    language,
-    blocks: parsed.blocks || [],
-    authorComments: parsed.authorComments || []
+    language: detectedLang
   };
 }
 
 /**
- * 组装高保真原文 Markdown
+ * 组装干净的原始 Markdown
  */
-function assembleRawMarkdown(data, nextId, categoryName) {
-  const { rawTitle, author, handle, sourceUrl, topCover, language, blocks, authorComments } = data;
+function assembleRawMarkdown(extractedData, nextId, categoryName) {
+  const { rawTitle, author, handle, sourceUrl, topCover, language, blocks, authorComments } = extractedData;
 
-  // 完整保留真实标题，仅清洗换行与多余空格，严禁截断
-  let refinedTitle = rawTitle.replace(/[\r\n]+/g, ' ').trim();
-  if (refinedTitle.startsWith('http')) {
-    refinedTitle = 'AI 工作流实战指南';
-  }
+  const isNeedTranslation = language !== '中文';
+  const displayLang = isNeedTranslation ? `${language} (原文待审)` : '中文 (原文待审)';
+  const refinedTitle = rawTitle.replace(/[\r\n]+/g, ' ').trim();
 
   const mdLines = [];
   mdLines.push('---');
   mdLines.push(`id: "${nextId}"`);
-  mdLines.push(`title: "${refinedTitle}"`);
+  mdLines.push(`title: "${refinedTitle.replace(/"/g, '\\"')}"`);
   mdLines.push(`author: "${author}"`);
   mdLines.push(`source_url: "${sourceUrl}"`);
   mdLines.push(`category: "${categoryName}"`);
-  mdLines.push(`language: "${language} (原文待审)"`);
+  mdLines.push(`language: "${displayLang}"`);
   mdLines.push(`created_at: "${new Date().toISOString().split('T')[0]}"`);
-  mdLines.push(`summary: "${refinedTitle}：实战操作与核心工作流完整原文"`);
+  mdLines.push(`summary: "${refinedTitle.replace(/"/g, '\\"')}：实战操作与核心工作流完整原文"`);
   mdLines.push('---');
   mdLines.push('');
   mdLines.push(`# [${nextId}] ${refinedTitle}`);
   mdLines.push('');
-  mdLines.push(`**作者**: ${author} (${handle || '@Creator'}) | **原文链接**: [查看 X 原始长文](${sourceUrl}) | **分类**: \`${categoryName}\` | **状态**: \`原文已完整下载，待人工审阅翻译\``);
+  mdLines.push(`> **作者**: ${author} (${handle || '@Creator'}) | **原文链接**: [查看 X 原始长文](${sourceUrl}) | **分类**: \`${categoryName}\` | **状态**: \`原文已完整下载，待人工审阅翻译\``);
   mdLines.push('');
   mdLines.push('---');
   mdLines.push('');
@@ -372,62 +354,25 @@ function assembleRawMarkdown(data, nextId, categoryName) {
     } else if (b.isH2) {
       mdLines.push(`## ${b.rawText}`);
       mdLines.push('');
-    } else if (b.isH3 || b.isNumberedSubhead) {
+    } else if (b.isH3) {
       mdLines.push(`### ${b.rawText}`);
       mdLines.push('');
     } else if (b.isUl) {
-      for (const item of b.listItems) {
-        mdLines.push(`* ${item}`);
-      }
+      for (const item of b.listItems) mdLines.push(`* ${item}`);
       mdLines.push('');
     } else if (b.isOl) {
-      for (let idx = 0; idx < b.listItems.length; idx++) {
-        mdLines.push(`${idx + 1}. ${b.listItems[idx]}`);
-      }
+      for (let idx = 0; idx < b.listItems.length; idx++) mdLines.push(`${idx + 1}. ${b.listItems[idx]}`);
       mdLines.push('');
-    } else if (b.isTweet && b.tweetData) {
-      const t = b.tweetData;
-      mdLines.push(`> 🐦 **嵌入推文引用** · **[${t.author || 'Creator'} (${t.handle || '@X'})](${t.url})** · ${t.time || '2026-08-18'}`);
-      mdLines.push('>');
-
-      const tweetLines = t.text.split('\n');
-      for (const tl of tweetLines) {
-        if (tl.trim()) mdLines.push(`> ${tl}`);
-        else mdLines.push('>');
-      }
-
-      if (t.media && t.media.length > 0) {
-        mdLines.push('>');
-        for (const img of t.media) {
-          mdLines.push(`> [![🎬 视频演示 / 示例配图](${img})](${t.url || '#'})`);
-        }
-      }
-
-      if (t.url) {
-        mdLines.push('>');
-        mdLines.push(`> [▶️ 点击在 X 上播放完整 30 秒 4K 视频演示](${t.url})`);
-      }
+    } else if (b.media && b.media.length > 0) {
+      for (const img of b.media) mdLines.push(`[![🎬 视频演示](${img})](${sourceUrl})`);
       mdLines.push('');
-    } else if (b.isPlainMedia) {
-      for (const img of b.media) {
-        mdLines.push(`[![🎬 视频演示](${img})](${sourceUrl})`);
-      }
-      mdLines.push('');
-      if (b.isPromptBlock) {
-        mdLines.push('```text');
-        mdLines.push(b.rawText);
-        mdLines.push('```');
+      if (b.rawText) {
+        mdLines.push(b.formattedText || b.rawText);
         mdLines.push('');
       }
-    } else if (b.isPromptBlock) {
-      mdLines.push('```text');
-      mdLines.push(b.rawText);
-      mdLines.push('```');
-      mdLines.push('');
-    } else if (b.rawText && !b.rawText.includes('帖子不可用')) {
+    } else if (b.rawText) {
       let txt = b.formattedText || b.rawText;
       txt = txt.replace(/<([a-zA-Z\s]+)>/g, '`<$1>`');
-      txt = txt.replace(/\*{3,}/g, '**');
       mdLines.push(txt);
       mdLines.push('');
     }
@@ -436,13 +381,13 @@ function assembleRawMarkdown(data, nextId, categoryName) {
   if (authorComments && authorComments.length > 0) {
     mdLines.push('---');
     mdLines.push('');
-    mdLines.push('## 💬 附录：作者在评论区核心补充与实操参数');
+    mdLines.push('## 💬 作者评论区重点补充');
     mdLines.push('');
     for (let cIdx = 0; cIdx < authorComments.length; cIdx++) {
-      mdLines.push(`> 💡 **作者补充 ${cIdx + 1}**：`);
-      mdLines.push(`> ${authorComments[cIdx].replace(/\n/g, '\n> ')}`);
-      mdLines.push('');
+      mdLines.push(`> 💡 **补充 [${cIdx + 1}]**：${authorComments[cIdx]}`);
+      mdLines.push('>');
     }
+    mdLines.push('');
   }
 
   return {
@@ -452,23 +397,22 @@ function assembleRawMarkdown(data, nextId, categoryName) {
 }
 
 /**
- * 节点 2 顺序串行执行主入口
+ * 节点 2 总入口：串行下载
  */
-export async function runStage2SequentialDownload() {
+export async function runStage2SequentialDownload(options = {}) {
   console.log('====================================================');
   console.log('📥 [节点 2] X 工作流长文串行逐篇下载与评论区整合系统');
   console.log('====================================================');
 
   if (!fs.existsSync(STAGE1_INPUT_FILE)) {
-    throw new Error(`找不到暂存清单: ${STAGE1_INPUT_FILE}`);
+    console.warn(`找不到暂存清单: ${STAGE1_INPUT_FILE}`);
+    return [];
   }
 
   const stage1Data = JSON.parse(fs.readFileSync(STAGE1_INPUT_FILE, 'utf8'));
-  const candidates = stage1Data.candidates || [];
-
+  const candidates = Array.isArray(stage1Data) ? stage1Data : (stage1Data.candidates || []);
   const downloadedIds = getDownloadedEntityIds();
 
-  // 当前最大编号
   const existingFiles = fs.existsSync(ARTICLES_DIR) ? fs.readdirSync(ARTICLES_DIR).filter(f => f.startsWith('wf-') && f.endsWith('.md')) : [];
   let maxId = 0;
   for (const f of existingFiles) {
@@ -559,10 +503,5 @@ export async function runStage2SequentialDownload() {
 }
 
 if (process.argv[1]?.endsWith('stage2_download_articles.mjs')) {
-  runStage2SequentialDownload()
-    .then(() => process.exit(0))
-    .catch((err) => {
-      console.error('Fatal error in stage 2:', err);
-      process.exit(1);
-    });
+  runStage2SequentialDownload().catch(console.error);
 }

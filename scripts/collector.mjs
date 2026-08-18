@@ -1,179 +1,108 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { PROMPT_MATRIX, queryGrokForWorkflows } from './grok_client.mjs';
-import { extractArticle } from './article_extractor.mjs';
-import { buildArticleDocument } from './translator.mjs';
-
-const WORKFLOWS_DIR = 'G:/x-expert/workflows-doc';
-const ARTICLES_DIR = path.join(WORKFLOWS_DIR, 'articles');
-
+#!/usr/bin/env node
 /**
- * 获取当前已收录的所有文章 source_url 清单及最大编号
+ * collector.mjs — 自媒体与一人公司高质量工作流总控生产引擎
+ *
+ * 串联 4 大核心阶段：
+ *   1. 链接采集去重 (Grok 6 组检索矩阵 + X 个人书签全量排重)
+ *   2. 文章串行高保真下载 (18 阶滚动、评论区提取、无截断原标题)
+ *   3. Baoyu 出版级精翻 (无机翻腔、100% 提示词与媒体保留)
+ *   4. 实战报告生成与双索引同步 (4 维实战格式 + INDEX / LATEST_100)
  */
-function getExistingWorkflows() {
-  const existingUrls = new Set();
-  let maxId = 0;
 
-  if (!fs.existsSync(ARTICLES_DIR)) {
-    return { existingUrls, maxId };
+import { runStage1CollectLinks } from './stage1_collect_links.mjs';
+import { runStage2SequentialDownload } from './stage2_download_articles.mjs';
+import { runStage3Translation } from './stage3_translate.mjs';
+import { runStage4GenerateReport } from './stage4_generate_report.mjs';
+
+function parseArgs(args) {
+  const opts = {
+    all: false,
+    stage: null,
+    grok: true,
+    bookmarks: true,
+    dryRun: false,
+    skipTranslate: false
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--all' || a === '-a') opts.all = true;
+    else if (a === '--stage' || a === '-s') opts.stage = parseInt(args[++i], 10);
+    else if (a === '--grok-only') { opts.grok = true; opts.bookmarks = false; }
+    else if (a === '--bookmarks-only') { opts.grok = false; opts.bookmarks = true; }
+    else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--skip-translate') opts.skipTranslate = true;
+    else if (a === '--help' || a === '-h') {
+      console.log(`
+用法: workflow-collector [选项]
+
+选项:
+  --all, -a            串行运行全部 4 个节点（采集 -> 下载 -> 精翻 -> 出报告）
+  --stage, -s <1-4>    独立运行指定阶段：
+                         1: 链接采集与去重 (Grok + X书签)
+                         2: 文章串行高保真下载 (18阶滚动+评论区提取)
+                         3: Baoyu 出版级精翻
+                         4: 实战报告生成与双索引同步
+  --grok-only          阶段 1 仅采集 Grok 检索矩阵
+  --bookmarks-only     阶段 1 仅采集 X 个人书签与文件夹
+  --skip-translate     跳过阶段 3 翻译直接出报告
+  --dry-run            测试模式，不落盘
+      `);
+      process.exit(0);
+    }
   }
 
-  const files = fs.readdirSync(ARTICLES_DIR).filter(f => f.startsWith('wf-') && f.endsWith('.md'));
-  for (const f of files) {
-    const filePath = path.join(ARTICLES_DIR, f);
-    const content = fs.readFileSync(filePath, 'utf8');
-    
-    // 匹配 id
-    const idMatch = content.match(/id:\s*"(\d+)"/);
-    if (idMatch) {
-      const num = parseInt(idMatch[1], 10);
-      if (num > maxId) maxId = num;
-    }
-
-    // 匹配 source_url
-    const urlMatch = content.match(/source_url:\s*"([^"]+)"/);
-    if (urlMatch) {
-      existingUrls.add(urlMatch[1].trim());
-      // 兼容两种 URL 格式: /username/article/ID 与 /i/article/ID
-      const idExtract = urlMatch[1].match(/\/article\/(\d+)/);
-      if (idExtract) {
-        existingUrls.add(idExtract[1]);
-      }
-    }
+  if (!opts.all && !opts.stage) {
+    opts.all = true; // 默认全量跑
   }
 
-  return { existingUrls, maxId };
+  return opts;
 }
 
-/**
- * 映射赛道为 5 大分类名称
- */
-function getCategoryDisplayName(cat) {
-  if (cat === 'create') return '🎬 视频与制片';
-  if (cat === 'monetize') return '💰 商业与变现';
-  return '🤖 Agent 与工作流';
-}
-
-/**
- * 生成 slug
- */
-function generateSlug(title) {
-  const pinyin = title
-    .toLowerCase()
-    .replace(/[^\w\s-]/g, '')
-    .trim()
-    .replace(/\s+/g, '-')
-    .slice(0, 30);
-  return pinyin || 'workflow';
-}
-
-/**
- * 主执行流水线
- */
 async function main() {
   const args = process.argv.slice(2);
-  const isAll = args.includes('--all');
-  const isDryRun = args.includes('--dry-run');
-  const langArg = args.find((_, i) => args[i - 1] === '--lang');
-  const typeArg = args.find((_, i) => args[i - 1] === '--type');
+  const opts = parseArgs(args);
 
-  let targetPrompts = PROMPT_MATRIX;
-  if (!isAll && (langArg || typeArg)) {
-    targetPrompts = PROMPT_MATRIX.filter(p => {
-      if (langArg && p.lang !== langArg) return false;
-      if (typeArg && p.category !== typeArg) return false;
-      return true;
-    });
-  }
+  console.log(`\n====================================================`);
+  console.log(`🚀 [Workflow Collector 总控] 启动工作流内容引擎`);
+  console.log(`====================================================`);
 
-  console.log('====================================================');
-  console.log('🚀 [Workflow Collector] 启动 X 工作流自动化采集与精翻 Skill');
-  console.log(`📋 本次执行任务数: ${targetPrompts.length} 组提示词检索`);
-  console.log('====================================================');
+  const startTime = Date.now();
 
-  const { existingUrls, maxId } = getExistingWorkflows();
-  console.log(`✓ 现有知识库已收录 ${existingUrls.size} 篇唯一文章，当前最大编号: [${maxId}]`);
-
-  let currentNextId = maxId;
-  const newlyIngested = [];
-
-  for (let i = 0; i < targetPrompts.length; i++) {
-    const promptItem = targetPrompts[i];
-    console.log(`\n--- [${i + 1}/${targetPrompts.length}] 处理矩阵: ${promptItem.langName} × ${promptItem.catName} ---`);
-
-    try {
-      // 1. 发送提示词至 Grok
-      const discoveredUrls = await queryGrokForWorkflows(promptItem);
-
-      if (isDryRun) {
-        console.log('ℹ️ [Dry Run 模式] 跳过后续正文提取与落盘。');
-        continue;
-      }
-
-      // 2. 逐一排重与抓取
-      for (const url of discoveredUrls) {
-        const articleIdMatch = url.match(/\/article\/(\d+)/);
-        const articleId = articleIdMatch ? articleIdMatch[1] : url;
-
-        if (existingUrls.has(url) || (articleIdMatch && existingUrls.has(articleId))) {
-          console.log(`⏩ [排重跳过] 文章已存在于库中: ${url}`);
-          continue;
-        }
-
-        console.log(`✨ [发现新文章] 开始采集: ${url}`);
-        try {
-          // 3. 提取全视觉内容
-          const extracted = await extractArticle(url);
-          currentNextId++;
-          const formattedId = String(currentNextId).padStart(2, '0');
-          const categoryName = getCategoryDisplayName(promptItem.category);
-
-          // 4. 组装与翻译
-          const { refinedTitle, content } = await buildArticleDocument(extracted, formattedId, categoryName);
-          const slug = generateSlug(refinedTitle);
-          const filename = `wf-${formattedId}-${slug}.md`;
-          const targetFilePath = path.join(ARTICLES_DIR, filename);
-
-          fs.writeFileSync(targetFilePath, content, 'utf8');
-          console.log(`✅ [入库成功] [${formattedId}] ${refinedTitle} -> ${filename}`);
-
-          existingUrls.add(url);
-          if (articleIdMatch) existingUrls.add(articleId);
-          newlyIngested.push({ id: formattedId, title: refinedTitle, url, lang: extracted.language });
-        } catch (e) {
-          console.error(`❌ [提取失败] ${url}:`, e.message);
-        }
-      }
-    } catch (err) {
-      console.error(`❌ [Grok 检索异常]:`, err.message);
+  try {
+    // 节点 1：链接采集与去重
+    if (opts.all || opts.stage === 1) {
+      console.log('\n▶ [节点 1/4] 开始执行链接采集与全域排重...');
+      await runStage1CollectLinks(opts);
     }
-  }
 
-  // 3. 刷新双索引
-  if (newlyIngested.length > 0) {
-    console.log('\n🔄 正在刷新 workflows-doc 分类双索引...');
-    try {
-      const updateScript = path.join('G:/x-expert/tools/update_workflows_index.mjs');
-      if (fs.existsSync(updateScript)) {
-        const { updateWorkflowsIndex } = await import(`file:///${updateScript.replace(/\\/g, '/')}`);
-        updateWorkflowsIndex();
-      }
-    } catch (e) {
-      console.warn('⚠️ 索引刷新提示:', e.message);
+    // 节点 2：文章串行高保真下载
+    if (opts.all || opts.stage === 2) {
+      console.log('\n▶ [节点 2/4] 开始执行文章串行高保真下载...');
+      await runStage2SequentialDownload(opts);
     }
-  }
 
-  console.log('\n====================================================');
-  console.log(`🎉 [采集完成] 本次共新增入库 ${newlyIngested.length} 篇高质量工作流长文！`);
-  console.log('====================================================');
-  for (const item of newlyIngested) {
-    console.log(`  [${item.id}] [${item.lang}] ${item.title}`);
-  }
+    // 节点 3：Baoyu 出版级精翻
+    if ((opts.all && !opts.skipTranslate) || opts.stage === 3) {
+      console.log('\n▶ [节点 3/4] 开始执行 Baoyu 出版级精翻...');
+      await runStage3Translation(opts);
+    }
 
-  process.exit(0);
+    // 节点 4：实战报告生成与双索引同步
+    if (opts.all || opts.stage === 4) {
+      console.log('\n▶ [节点 4/4] 开始生成今日实战报告与同步双索引...');
+      await runStage4GenerateReport(opts);
+    }
+
+    const costSec = ((Date.now() - startTime) / 1000).toFixed(1);
+    console.log(`\n====================================================`);
+    console.log(`🎉 [全流程执行完毕] 耗时 ${costSec} 秒，全部工作流已安全落盘并索引！`);
+    console.log(`====================================================\n`);
+
+  } catch (err) {
+    console.error('\n❌ [总控运行失败]:', err);
+    process.exit(1);
+  }
 }
 
-main().catch((err) => {
-  console.error('Fatal error:', err);
-  process.exit(1);
-});
+main();
