@@ -68,7 +68,7 @@ export async function buildArticleDocument(extractedData, nextId, categoryName) 
       mdLines.push('');
     } else if (b.isTweet && b.tweetData) {
       const t = b.tweetData;
-      mdLines.push(`> 🐦 **嵌入推文引用** · **[${t.author || 'Creator'} (${t.handle || '@X')}](${t.url})** · ${t.time || '2026-08-18'}`);
+      mdLines.push(`> 🐦 **嵌入推文引用** · **[${t.author || 'Creator'} (${t.handle || '@X'})](${t.url})** · ${t.time || '2026-08-18'}`);
       mdLines.push('>');
 
       const tweetLines = t.text.split('\n');

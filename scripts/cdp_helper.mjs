@@ -1,8 +1,19 @@
 import http from 'node:http';
-import WebSocket from 'ws';
 
 export const CDP_HOST = '127.0.0.1';
 export const CDP_PORT = 9221;
+
+async function getWebSocketClass() {
+  if (typeof globalThis.WebSocket !== 'undefined') {
+    return globalThis.WebSocket;
+  }
+  try {
+    const wsModule = await import('ws');
+    return wsModule.default || wsModule;
+  } catch (e) {
+    throw new Error('No WebSocket implementation found. Please run with Bun or install ws via npm install.');
+  }
+}
 
 export async function getWsUrl(urlFilter = '') {
   return new Promise((resolve, reject) => {
@@ -33,29 +44,45 @@ export async function getWsUrl(urlFilter = '') {
 export function sendCommand(ws, method, params = {}) {
   return new Promise((resolve, reject) => {
     const id = Math.floor(Math.random() * 1000000);
-    const handler = (msg) => {
+    const handler = (event) => {
       try {
-        const res = JSON.parse(msg);
+        const raw = typeof event.data !== 'undefined' ? event.data : event;
+        const res = JSON.parse(raw);
         if (res.id === id) {
-          ws.off('message', handler);
+          if (typeof ws.removeEventListener === 'function') {
+            ws.removeEventListener('message', handler);
+          } else if (typeof ws.off === 'function') {
+            ws.off('message', handler);
+          }
           if (res.error) reject(res.error);
           else resolve(res);
         }
-      } catch (e) {
-        // ignore JSON parse error for unrelated stream events
-      }
+      } catch (e) {}
     };
-    ws.on('message', handler);
+
+    if (typeof ws.addEventListener === 'function') {
+      ws.addEventListener('message', handler);
+    } else if (typeof ws.on === 'function') {
+      ws.on('message', handler);
+    }
+
     ws.send(JSON.stringify({ id, method, params }));
   });
 }
 
 export async function createCdpClient(urlFilter = '') {
+  const WebSocketClass = await getWebSocketClass();
   const wsUrl = await getWsUrl(urlFilter);
-  const ws = new WebSocket(wsUrl);
+  const ws = new WebSocketClass(wsUrl);
+
   await new Promise((resolve, reject) => {
-    ws.on('open', resolve);
-    ws.on('error', reject);
+    if (typeof ws.addEventListener === 'function') {
+      ws.addEventListener('open', resolve);
+      ws.addEventListener('error', reject);
+    } else {
+      ws.on('open', resolve);
+      ws.on('error', reject);
+    }
   });
 
   return {

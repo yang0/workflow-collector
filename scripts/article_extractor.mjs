@@ -1,47 +1,52 @@
-import { createCdpClient } from './cdp_helper.mjs';
+const PLAYWRIGHT_CORE = 'file:///E:/projectHome/media-cli/grok/cli/node_modules/playwright-core/index.js';
+const CDP_URL = 'http://127.0.0.1:9221';
 
 /**
  * 高保真提取 X 长文全视觉内容
  */
 export async function extractArticle(articleUrl) {
   console.log(`\n📥 [高保真提取] 正在抓取文章: ${articleUrl}`);
-  const client = await createCdpClient('x.com');
+  const { chromium } = (await import(PLAYWRIGHT_CORE)).default;
+  const browser = await chromium.connectOverCDP(CDP_URL);
+  const context = browser.contexts()[0] || await browser.newContext();
+  const page = await context.newPage();
 
-  await client.send('Page.navigate', { url: articleUrl });
-  await new Promise(r => setTimeout(r, 6000));
+  try {
+    await page.goto(articleUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
+    await page.waitForTimeout(4000);
 
-  // 1. 点击“显示原文”以获取最原汁原味的内容
-  await client.send('Runtime.evaluate', {
-    expression: `(() => {
-      const btns = Array.from(document.querySelectorAll('button, span')).filter(el => el.innerText && el.innerText.includes('显示原文'));
-      btns.forEach(b => b.click());
-    })()`
-  });
-  await new Promise(r => setTimeout(r, 1000));
+    // 1. 点击“显示原文”
+    try {
+      const origBtn = page.locator('button:has-text("显示原文"), span:has-text("显示原文")').first();
+      if (await origBtn.count() > 0) {
+        await origBtn.click();
+        await page.waitForTimeout(1000);
+      }
+    } catch (e) {}
 
-  // 2. 展开推文中的“显示更多”
-  await client.send('Runtime.evaluate', {
-    expression: `(() => {
-      const btns = Array.from(document.querySelectorAll('button, span, div[role="button"]')).filter(el => el.innerText && (el.innerText === '显示更多' || el.innerText.includes('Show more')));
-      btns.forEach(b => b.click());
-    })()`
-  });
-  await new Promise(r => setTimeout(r, 1500));
+    // 2. 展开推文中的“显示更多”
+    try {
+      const showMoreBtns = page.locator('button:has-text("显示更多"), span:has-text("显示更多"), button:has-text("Show more"), span:has-text("Show more")');
+      const count = await showMoreBtns.count();
+      for (let i = 0; i < count; i++) {
+        await showMoreBtns.nth(i).click().catch(() => {});
+      }
+      if (count > 0) await page.waitForTimeout(1500);
+    } catch (e) {}
 
-  // 3. 递归解析 DOM 树
-  const extractRes = await client.send('Runtime.evaluate', {
-    expression: `JSON.stringify((() => {
+    // 3. 递归解析 DOM 树
+    const parsed = await page.evaluate(() => {
       try {
         // 1. 标题
         const titleEl = document.querySelector('[data-testid="twitter-article-title"]');
-        const rawTitle = titleEl ? titleEl.innerText.trim() : document.title.replace(/ \\/ X$/, '').trim();
+        const rawTitle = titleEl ? titleEl.innerText.trim() : document.title.replace(/ \/ X$/, '').trim();
 
         // 2. 作者与 Handle
         const userEl = document.querySelector('[data-testid="User-Name"]');
         let author = 'Creator';
         let handle = '';
         if (userEl) {
-          const lines = userEl.innerText.split('\\n');
+          const lines = userEl.innerText.split('\n');
           author = lines[0] || 'Creator';
           handle = lines.find(s => s.startsWith('@')) || '';
         }
@@ -60,7 +65,7 @@ export async function extractArticle(articleUrl) {
 
           const tag = node.tagName.toLowerCase();
           if (tag === 'img' || tag === 'video' || tag === 'svg') return '';
-          if (tag === 'br') return '\\n';
+          if (tag === 'br') return '\n';
 
           let inner = '';
           for (let i = 0; i < node.childNodes.length; i++) {
@@ -82,14 +87,14 @@ export async function extractArticle(articleUrl) {
           }
 
           if (isBold && inner.trim()) {
-            const leading = inner.match(/^\\s*/)[0];
-            const trailing = inner.match(/\\s*$/)[0];
+            const leading = inner.match(/^\s*/)[0];
+            const trailing = inner.match(/\s*$/)[0];
             return leading + '**' + inner.trim() + '**' + trailing;
           }
 
           if (isItalic && inner.trim()) {
-            const leading = inner.match(/^\\s*/)[0];
-            const trailing = inner.match(/\\s*$/)[0];
+            const leading = inner.match(/^\s*/)[0];
+            const trailing = inner.match(/\s*$/)[0];
             return leading + '*' + inner.trim() + '*' + trailing;
           }
 
@@ -115,7 +120,7 @@ export async function extractArticle(articleUrl) {
           let listItems = [];
           if (isUl || isOl) {
             const liElements = Array.from(el.querySelectorAll('li'));
-            listItems = liElements.map(li => getFormattedMarkdown(li).trim().replace(/\\s+/g, ' ')).filter(Boolean);
+            listItems = liElements.map(li => getFormattedMarkdown(li).trim().replace(/\s+/g, ' ')).filter(Boolean);
           }
 
           // 嵌入推文
@@ -127,7 +132,7 @@ export async function extractArticle(articleUrl) {
           const bgElements = Array.from(el.querySelectorAll('[style*="background-image"], [style*="url("]'));
           const bgUrls = bgElements.map(bgEl => {
             const s = bgEl.getAttribute('style') || '';
-            const m = s.match(/url\\(["']?(https:\\/\\/pbs\\.twimg\\.com\\/[^"']+)["']?\\)/);
+            const m = s.match(/url\(["']?(https:\/\/pbs\.twimg\.com\/[^"']+)["']?\)/);
             return m ? m[1] : null;
           }).filter(Boolean);
 
@@ -147,7 +152,7 @@ export async function extractArticle(articleUrl) {
             let tAuthor = 'Creator';
             let tHandle = '';
             if (tweetUserEl) {
-              const rawU = tweetUserEl.innerText.split('\\n');
+              const rawU = tweetUserEl.innerText.split('\n');
               tAuthor = rawU[0] || 'Creator';
               tHandle = rawU.find(s => s.startsWith('@')) || '';
             }
@@ -163,7 +168,7 @@ export async function extractArticle(articleUrl) {
           }
 
           const formattedText = getFormattedMarkdown(el).trim();
-          const isNumberedSubhead = /^\\d+\\.\\s+[A-Z]/.test(rawText) && rawText.length < 80;
+          const isNumberedSubhead = /^\d+\.\s+[A-Z]/.test(rawText) && rawText.length < 80;
           const isPromptBlock = rawText.startsWith('Main subject:') || rawText.startsWith('Location:') || rawText.startsWith('Visual Style:') || rawText.startsWith('[0-8s]') || rawText.startsWith('Edit @Video') || rawText.startsWith('@Image 1');
 
           blocks.push({
@@ -193,33 +198,34 @@ export async function extractArticle(articleUrl) {
       } catch(err) {
         return { error: err.message, stack: err.stack };
       }
-    })())`,
-    returnByValue: true
-  });
+    });
 
-  const parsed = JSON.parse(extractRes.result?.result?.value || '{}');
-  client.close();
+    await page.close();
 
-  if (parsed.error) {
-    throw new Error(`DOM Extraction error: ${parsed.error}`);
+    if (parsed.error) {
+      throw new Error(`DOM Extraction error: ${parsed.error}`);
+    }
+
+    // 判断语言
+    let sampleText = (parsed.blocks || []).map(b => b.rawText).join(' ');
+    const zhCount = (sampleText.match(/[\u4e00-\u9fa5]/g) || []).length;
+    const jaCount = (sampleText.match(/[\u3040-\u30ff]/g) || []).length;
+    
+    let language = '英文';
+    if (jaCount > 30) language = '日文';
+    else if (zhCount > 100) language = '中文';
+
+    return {
+      rawTitle: parsed.rawTitle,
+      author: parsed.author,
+      handle: parsed.handle,
+      sourceUrl: articleUrl,
+      topCover: parsed.topCover,
+      language,
+      blocks: parsed.blocks || []
+    };
+  } catch (e) {
+    try { await page.close(); } catch (err) {}
+    throw e;
   }
-
-  // 判断语言
-  let sampleText = (parsed.blocks || []).map(b => b.rawText).join(' ');
-  const zhCount = (sampleText.match(/[\u4e00-\u9fa5]/g) || []).length;
-  const jaCount = (sampleText.match(/[\u3040-\u30ff]/g) || []).length;
-  
-  let language = '英文';
-  if (jaCount > 30) language = '日文';
-  else if (zhCount > 100) language = '中文';
-
-  return {
-    rawTitle: parsed.rawTitle,
-    author: parsed.author,
-    handle: parsed.handle,
-    sourceUrl: articleUrl,
-    topCover: parsed.topCover,
-    language,
-    blocks: parsed.blocks || []
-  };
 }

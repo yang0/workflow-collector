@@ -1,4 +1,7 @@
-import { createCdpClient } from './cdp_helper.mjs';
+import fs from 'node:fs';
+
+const PLAYWRIGHT_CORE = 'file:///E:/projectHome/media-cli/grok/cli/node_modules/playwright-core/index.js';
+const CDP_URL = 'http://127.0.0.1:9221';
 
 /**
  * 6 组提示词配置矩阵
@@ -16,121 +19,73 @@ export async function queryGrokForWorkflows(promptItem) {
   console.log(`\n🤖 [Grok 检索] 正在向 Grok 发送查询: [${promptItem.langName} × ${promptItem.catName}]`);
   console.log(`💬 提示词: ${promptItem.prompt}`);
 
-  const client = await createCdpClient('x.com');
+  const { chromium } = (await import(PLAYWRIGHT_CORE)).default;
+  const browser = await chromium.connectOverCDP(CDP_URL);
+  const context = browser.contexts()[0] || await browser.newContext();
+  const page = await context.newPage();
 
-  // 1. 确保在 Grok 页面
-  await client.send('Runtime.evaluate', {
-    expression: `(() => {
-      if (!location.href.includes('/i/grok') && !location.href.includes('grok')) {
-        location.href = 'https://x.com/i/grok';
-      }
-    })()`
-  });
+  try {
+    await page.goto('https://x.com/i/grok', { waitUntil: 'domcontentloaded', timeout: 35000 });
+    await page.waitForTimeout(3000);
 
-  await new Promise(r => setTimeout(r, 4000));
+    const inputArea = page.locator('textarea[placeholder*="Grok"], div[data-testid="tweetTextarea_0"], div[contenteditable="true"], textarea').first();
+    await inputArea.waitFor({ state: 'visible', timeout: 10000 });
+    await inputArea.click();
+    await page.waitForTimeout(500);
 
-  // 2. 找到输入框并填入提示词
-  const inputRes = await client.send('Runtime.evaluate', {
-    expression: `(() => {
-      const textarea = document.querySelector('textarea, div[contenteditable="true"], [data-testid="grok-input"]');
-      if (!textarea) return { error: 'Grok input box not found' };
+    await page.keyboard.insertText(promptItem.prompt);
+    await page.waitForTimeout(1000);
+    await page.keyboard.press('Enter');
 
-      textarea.focus();
-      if (textarea.tagName === 'TEXTAREA') {
-        textarea.value = ${JSON.stringify(promptItem.prompt)};
-        textarea.dispatchEvent(new Event('input', { bubbles: true }));
-      } else {
-        textarea.innerText = ${JSON.stringify(promptItem.prompt)};
-        textarea.dispatchEvent(new Event('input', { bubbles: true }));
-      }
+    console.log('⏳ 提示词已发送，等待 Grok 深度搜索与完整生成（最长 45s）...');
 
-      return { success: true };
-    })()`,
-    returnByValue: true
-  });
+    // 轮询等待
+    let waited = 0;
+    while (waited < 45000) {
+      await page.waitForTimeout(4000);
+      waited += 4000;
 
-  if (inputRes.result?.result?.value?.error) {
-    console.error('❌ 输入框定位失败:', inputRes.result.result.value.error);
-    client.close();
-    return [];
-  }
-
-  await new Promise(r => setTimeout(r, 800));
-
-  // 3. 点击发送按钮或回车
-  await client.send('Runtime.evaluate', {
-    expression: `(() => {
-      const btn = document.querySelector('[data-testid="grok-send-button"], button[aria-label*="Grok"], button[aria-label*="Send"], div[role="button"][aria-label*="Send"], button[type="submit"]');
-      if (btn) {
-        btn.click();
-      } else {
-        const textarea = document.querySelector('textarea, div[contenteditable="true"]');
-        if (textarea) {
-          textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-        }
-      }
-    })()`
-  });
-
-  console.log('⏳ 提示词已发送，等待 Grok 深度搜索与完整生成（最多 60s）...');
-
-  // 4. 轮询等待 Grok 生成完毕
-  let totalWaited = 0;
-  while (totalWaited < 60000) {
-    await new Promise(r => setTimeout(r, 4000));
-    totalWaited += 4000;
-
-    const statusCheck = await client.send('Runtime.evaluate', {
-      expression: `(() => {
+      const isThinking = await page.evaluate(() => {
         const text = document.body.innerText || '';
-        const isThinking = text.includes('思考中') || text.includes('Thinking') || text.includes('努力思考') || text.includes('在 X 上搜索');
-        const links = Array.from(document.querySelectorAll('a[href*="/article/"]')).map(a => a.href);
-        const allLinks = Array.from(document.querySelectorAll('a')).map(a => a.href).filter(h => h.includes('x.com/') && (h.includes('/article/') || h.includes('/status/')));
-        
-        return {
-          isThinking,
-          articleLinks: [...new Set(links)],
-          allXLinks: [...new Set(allLinks)],
-          textSnippet: text.slice(-300)
-        };
-      })()`,
-      returnByValue: true
+        return text.includes('思考中') || text.includes('Thinking') || text.includes('努力思考') || text.includes('在 X 上搜索');
+      });
+
+      const linksCount = await page.evaluate(() => {
+        return document.querySelectorAll('a[href*="/article/"], a[href*="/status/"]').length;
+      });
+
+      process.stdout.write(`\r  [已等待 ${waited / 1000}s] 思考中: ${isThinking} | 发现 X 链接数: ${linksCount}`);
+
+      if (!isThinking && waited >= 12000 && (linksCount > 0 || waited >= 35000)) {
+        console.log('\n✓ Grok 生成完成！');
+        break;
+      }
+    }
+
+    // 提取所有 X article 链接并严格清洗
+    const discoveredUrls = await page.evaluate(() => {
+      const links = Array.from(document.querySelectorAll('a[href*="/article/"]')).map(a => a.href);
+      const text = document.body.innerText || '';
+      
+      const allMatches = text.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/g) || [];
+      const linkMatches = links.map(l => {
+        const m = l.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/);
+        return m ? m[0] : null;
+      }).filter(Boolean);
+
+      return [...new Set([...linkMatches, ...allMatches])];
     });
 
-    const status = statusCheck.result?.result?.value;
-    process.stdout.write(`\r  [已等待 ${totalWaited / 1000}s] 思考/搜索中: ${status?.isThinking} | 发现 Article 链接: ${status?.articleLinks?.length || 0}`);
-
-    if (!status?.isThinking && totalWaited >= 12000 && (status?.articleLinks?.length > 0 || totalWaited >= 35000)) {
-      console.log('\n✓ Grok 生成完成！');
-      break;
+    console.log(`\n🎉 [${promptItem.langName} × ${promptItem.catName}] 共提取到 ${discoveredUrls.length} 篇候选文章链接:`);
+    for (const u of discoveredUrls) {
+      console.log(`  🔗 ${u}`);
     }
+
+    await page.close();
+    return discoveredUrls;
+  } catch (err) {
+    console.error('❌ Grok 交互出错:', err.message);
+    try { await page.close(); } catch (e) {}
+    return [];
   }
-
-  // 5. 提取文章链接及上下文
-  const extractUrlsRes = await client.send('Runtime.evaluate', {
-    expression: `(() => {
-      const links = Array.from(document.querySelectorAll('a[href*="/article/"]')).map(a => ({
-        url: a.href,
-        text: (a.innerText || '').trim()
-      }));
-
-      // 从文本正文中正则提取裸露的 x article 链接
-      const bodyText = document.body.innerText || '';
-      const textMatches = bodyText.match(/https:\\/\\/x\\.com\\/[^\\s\\n\\/]+\\/article\\/[0-9]+/g) || [];
-      const iMatches = bodyText.match(/https:\\/\\/x\\.com\\/i\\/article\\/[0-9]+/g) || [];
-      
-      const allUrls = [...new Set([...links.map(l => l.url), ...textMatches, ...iMatches])];
-      return allUrls;
-    })()`,
-    returnByValue: true
-  });
-
-  const discoveredUrls = extractUrlsRes.result?.result?.value || [];
-  console.log(`\n🎉 [${promptItem.langName} × ${promptItem.catName}] 共发现 ${discoveredUrls.length} 篇候选 X 工作流文章:`);
-  for (const u of discoveredUrls) {
-    console.log(`  🔗 ${u}`);
-  }
-
-  client.close();
-  return discoveredUrls;
 }
