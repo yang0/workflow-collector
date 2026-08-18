@@ -1,0 +1,29 @@
+{
+  "name": "workflow-collector",
+  "version": "1.0.0",
+  "description": "X (Twitter) 高质量工作流长文自动化采集与精翻一体化 Skill",
+  "main": "scripts/collector.mjs",
+  "type": "module",
+  "bin": {
+    "workflow-collector": "bin/workflow-collector.mjs"
+  },
+  "scripts": {
+    "collect": "node scripts/collector.mjs",
+    "collect:all": "node scripts/collector.mjs --all",
+    "test:query": "node scripts/grok_client.mjs --test"
+  },
+  "keywords": [
+    "x",
+    "twitter",
+    "workflow",
+    "grok",
+    "crawler",
+    "translator",
+    "baoyu-translate"
+  ],
+  "author": "yang0",
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
