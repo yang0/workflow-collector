@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pkg from 'file:///E:/projectHome/media-cli/grok/cli/node_modules/playwright-core/index.js';
 const { chromium } = pkg;
+import { updateWorkflowsIndex } from './update_workflows_index.mjs';
 
 const CDP_URL = 'http://127.0.0.1:9221';
 const WORKFLOWS_DIR = 'G:/x-expert/workflows-doc';
@@ -10,7 +11,7 @@ const STAGE1_INPUT_FILE = path.join(WORKFLOWS_DIR, 'staged_candidates.json');
 const STAGE2_OUTPUT_FILE = path.join(WORKFLOWS_DIR, 'staged_downloaded.json');
 
 /**
- * 映射赛道为 5 大分类名称
+ * 赛道映射
  */
 function getCategoryDisplayName(cat) {
   if (cat === 'create' || cat === '创作') return '🎬 视频与制片';
@@ -32,34 +33,63 @@ function generateSlug(title) {
 }
 
 /**
- * 高保真抓取单篇文章/Thread及作者评论区补充内容
+ * 获取现有库与当前批次中已存在的全部 ID
  */
-async function downloadSingleArticle(page, candidate) {
+function getDownloadedEntityIds() {
+  const ids = new Set();
+  if (fs.existsSync(ARTICLES_DIR)) {
+    const files = fs.readdirSync(ARTICLES_DIR).filter(f => f.startsWith('wf-') && f.endsWith('.md'));
+    for (const f of files) {
+      const content = fs.readFileSync(path.join(ARTICLES_DIR, f), 'utf8');
+      const urlM = content.match(/source_url:\s*"([^"]+)"/);
+      if (urlM) {
+        ids.add(urlM[1].trim());
+        const idM = urlM[1].match(/(?:article|status)\/(\d+)/);
+        if (idM) ids.add(idM[1]);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * 串行下载单篇长文
+ */
+async function downloadSingleArticle(page, candidate, downloadedIds) {
   const targetUrl = candidate.url;
-  console.log(`\n📥 [高保真下载] 正在抓取: ${targetUrl} [${candidate.lang} | ${candidate.category}]`);
+  console.log(`\n📥 [串行下载] 正在抓取: ${targetUrl} [${candidate.lang} | ${candidate.category}]`);
 
   await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
   await page.waitForTimeout(4000);
 
-  // 1. 如果是 status 页面，检查是否有“查看完整文章”或嵌入长文链接
-  let isArticle = targetUrl.includes('/article/');
-  let currentUrl = targetUrl;
+  // 1. 防御重定向与无效页
+  const pageUrl = page.url();
+  if (pageUrl.includes('/explore') || pageUrl.includes('/home')) {
+    console.warn(`⚠️ [跳过无效链接] 目标链接已失效或被重定向至探索页: ${targetUrl}`);
+    return null;
+  }
 
-  if (!isArticle) {
+  // 2. 如果是 status 页面，检查是否跳转至 article
+  let currentUrl = targetUrl;
+  if (targetUrl.includes('/status/')) {
     const articleLink = await page.evaluate(() => {
       const a = document.querySelector('a[href*="/article/"]');
       return a ? a.href : null;
     });
     if (articleLink) {
-      console.log(`↪️ 发现嵌入的长文链接，跳转至长文详情页: ${articleLink}`);
+      const artIdMatch = articleLink.match(/\/article\/(\d+)/);
+      if (artIdMatch && downloadedIds.has(artIdMatch[1])) {
+        console.log(`⏩ [排重跳过] 嵌入的长文 ID [${artIdMatch[1]}] 已在库中下载过，跳过重复抓取。`);
+        return null;
+      }
+      console.log(`↪️ 发现嵌入长文链接，跳转至长文详情页: ${articleLink}`);
       await page.goto(articleLink, { waitUntil: 'domcontentloaded', timeout: 35000 });
       await page.waitForTimeout(4000);
-      isArticle = true;
       currentUrl = articleLink;
     }
   }
 
-  // 2. 点击“显示原文”
+  // 3. 点击“显示原文”
   try {
     const origBtn = page.locator('button:has-text("显示原文"), span:has-text("显示原文")').first();
     if (await origBtn.count() > 0) {
@@ -68,7 +98,7 @@ async function downloadSingleArticle(page, candidate) {
     }
   } catch (e) {}
 
-  // 3. 全量渐进式滚动，触发全部 300+ 虚拟 DOM 节点与评论区
+  // 4. 18 阶渐进式滚动加载全量 DOM
   for (let s = 0; s < 18; s++) {
     await page.evaluate(() => window.scrollBy(0, 1200));
     await page.waitForTimeout(300);
@@ -76,7 +106,7 @@ async function downloadSingleArticle(page, candidate) {
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.waitForTimeout(1000);
 
-  // 4. 展开推文中的“显示更多”
+  // 5. 展开推文中的“显示更多”
   try {
     const showMoreBtns = page.locator('button:has-text("显示更多"), span:has-text("显示更多"), button:has-text("Show more"), span:has-text("Show more")');
     const count = await showMoreBtns.count();
@@ -86,14 +116,16 @@ async function downloadSingleArticle(page, candidate) {
     if (count > 0) await page.waitForTimeout(1500);
   } catch (e) {}
 
-  // 5. 提取正文内容、作者信息与作者在评论区的核心补充
+  // 6. 提取 DOM
   const parsed = await page.evaluate(() => {
     try {
-      // 1. 标题
       const titleEl = document.querySelector('[data-testid="twitter-article-title"]');
-      const rawTitle = titleEl ? titleEl.innerText.trim() : document.title.replace(/ \/ X$/, '').trim();
+      let rawTitle = titleEl ? titleEl.innerText.trim() : document.title.replace(/ \/ X$/, '').trim();
 
-      // 2. 作者与 Handle
+      if (rawTitle === '探索' || rawTitle === '主页' || rawTitle === 'Explore') {
+        return { isExploreRedirect: true };
+      }
+
       const userEl = document.querySelector('[data-testid="User-Name"]');
       let author = 'Creator';
       let handle = '';
@@ -103,7 +135,6 @@ async function downloadSingleArticle(page, candidate) {
         handle = lines.find(s => s.startsWith('@')) || '';
       }
 
-      // 3. 顶部宽幅封面
       const coverImg = document.querySelector('article > div:first-child img:not([src*="profile_images"]):not([src*="emoji"])') || document.querySelector('img[src*="pbs.twimg.com/media/"]');
       const topCover = coverImg ? coverImg.src : null;
 
@@ -150,7 +181,6 @@ async function downloadSingleArticle(page, candidate) {
         return inner;
       }
 
-      // 正文容器
       const editor = document.querySelector('[data-contents="true"]');
       const blocks = [];
       const container = editor || document.querySelector('article') || document.body;
@@ -238,7 +268,7 @@ async function downloadSingleArticle(page, candidate) {
         });
       }
 
-      // 4. 提取作者在评论区（Replies）的干货补充内容
+      // 提取作者在评论区的干货补充
       const allTweetCells = Array.from(document.querySelectorAll('[data-testid="cellInnerDiv"]'));
       const authorComments = [];
 
@@ -246,13 +276,11 @@ async function downloadSingleArticle(page, candidate) {
         const userHeader = cell.querySelector('[data-testid="User-Name"]');
         if (!userHeader) continue;
         const uText = userHeader.innerText || '';
-        // 必须是原作者本人的回复
         if (handle && uText.includes(handle)) {
           const tweetTextEl = cell.querySelector('[data-testid="tweetText"]');
           if (tweetTextEl) {
             const text = tweetTextEl.innerText.trim();
-            // 过滤掉纯社交寒暄（如 "thanks", "谢谢", "yes"）
-            if (text.length > 20 && !text.startsWith('http') && !rawTitle.includes(text.slice(0, 15))) {
+            if (text.length > 20 && !rawTitle.includes(text.slice(0, 15))) {
               authorComments.push(text);
             }
           }
@@ -267,12 +295,15 @@ async function downloadSingleArticle(page, candidate) {
         blocks,
         authorComments: [...new Set(authorComments)].slice(0, 5)
       };
-    } catch (e) {
+    } catch(e) {
       return { error: e.message };
     }
   });
 
-  if (parsed.error) throw new Error(parsed.error);
+  if (parsed.isExploreRedirect || !parsed.blocks || parsed.blocks.length < 2) {
+    console.warn(`⚠️ [跳过无效/截断页面] 页面内容异常: ${targetUrl}`);
+    return null;
+  }
 
   // 判断语言
   let sampleText = (parsed.blocks || []).map(b => b.rawText).join(' ');
@@ -296,7 +327,7 @@ async function downloadSingleArticle(page, candidate) {
 }
 
 /**
- * 组装高保真原文 Markdown 文档（含作者评论区智能排版整合）
+ * 组装高保真原文 Markdown
  */
 function assembleRawMarkdown(data, nextId, categoryName) {
   const { rawTitle, author, handle, sourceUrl, topCover, language, blocks, authorComments } = data;
@@ -325,13 +356,11 @@ function assembleRawMarkdown(data, nextId, categoryName) {
   mdLines.push('---');
   mdLines.push('');
 
-  // 顶部封面
   if (topCover) {
     mdLines.push(`![文章封面](${topCover})`);
     mdLines.push('');
   }
 
-  // 逐段组装正文
   for (const b of blocks) {
     if (b.isDivider) {
       mdLines.push('---');
@@ -357,16 +386,13 @@ function assembleRawMarkdown(data, nextId, categoryName) {
       mdLines.push('');
     } else if (b.isTweet && b.tweetData) {
       const t = b.tweetData;
-      mdLines.push(`> 🐦 **嵌入推文引用** · **[${t.author || 'Creator'} (${t.handle || '@X')}](${t.url})** · ${t.time || '2026-08-18'}`);
+      mdLines.push(`> 🐦 **嵌入推文引用** · **[${t.author || 'Creator'} (${t.handle || '@X'})](${t.url})** · ${t.time || '2026-08-18'}`);
       mdLines.push('>');
 
       const tweetLines = t.text.split('\n');
       for (const tl of tweetLines) {
-        if (tl.trim()) {
-          mdLines.push(`> ${tl}`);
-        } else {
-          mdLines.push('>');
-        }
+        if (tl.trim()) mdLines.push(`> ${tl}`);
+        else mdLines.push('>');
       }
 
       if (t.media && t.media.length > 0) {
@@ -406,7 +432,6 @@ function assembleRawMarkdown(data, nextId, categoryName) {
     }
   }
 
-  // 6. 智能整合：如果作者在评论区有干货补充，单独排版成附录
   if (authorComments && authorComments.length > 0) {
     mdLines.push('---');
     mdLines.push('');
@@ -426,23 +451,23 @@ function assembleRawMarkdown(data, nextId, categoryName) {
 }
 
 /**
- * 节点 2 主执行流水线：遍历暂存链接，下载完整原文并落盘
+ * 节点 2 顺序串行执行主入口
  */
-export async function runStage2ArticleDownload() {
+export async function runStage2SequentialDownload() {
   console.log('====================================================');
-  console.log('📥 [工作节点 2] X 工作流长文全量高保真下载与评论区整合系统启动');
+  console.log('📥 [节点 2] X 工作流长文串行逐篇下载与评论区整合系统');
   console.log('====================================================');
 
   if (!fs.existsSync(STAGE1_INPUT_FILE)) {
-    throw new Error(`找不到节点 1 的暂存清单: ${STAGE1_INPUT_FILE}，请先执行节点 1！`);
+    throw new Error(`找不到暂存清单: ${STAGE1_INPUT_FILE}`);
   }
 
   const stage1Data = JSON.parse(fs.readFileSync(STAGE1_INPUT_FILE, 'utf8'));
   const candidates = stage1Data.candidates || [];
 
-  console.log(`✓ 读取到 ${candidates.length} 篇待下载候选文章`);
+  const downloadedIds = getDownloadedEntityIds();
 
-  // 计算当前最大编号
+  // 当前最大编号
   const existingFiles = fs.existsSync(ARTICLES_DIR) ? fs.readdirSync(ARTICLES_DIR).filter(f => f.startsWith('wf-') && f.endsWith('.md')) : [];
   let maxId = 0;
   for (const f of existingFiles) {
@@ -453,22 +478,32 @@ export async function runStage2ArticleDownload() {
     }
   }
 
-  console.log(`✓ 当前知识库最大编号: [${maxId}]，本次新增从 [${maxId + 1}] 开始编号`);
+  console.log(`✓ 现有知识库已收录 ${existingFiles.length} 篇（最大编号: [${maxId}]）`);
+  console.log(`✓ 候选池共有 ${candidates.length} 篇待处理链接，正在启动串行下载...\n`);
 
   const browser = await chromium.connectOverCDP(CDP_URL);
   const context = browser.contexts()[0] || await browser.newContext();
   const page = await context.newPage();
 
   let currentId = maxId;
-  const downloadedRecords = [];
+  const successRecords = [];
 
   try {
     for (let i = 0; i < candidates.length; i++) {
       const item = candidates[i];
-      console.log(`\n▶ [${i + 1}/${candidates.length}] 下载文章: ${item.url}`);
+      console.log(`----------------------------------------------------`);
+      console.log(`▶ [${i + 1}/${candidates.length}] 处理: ${item.url} (${item.lang} | ${item.category})`);
+
+      const idMatch = item.url.match(/(?:article|status)\/(\d+)/);
+      if (idMatch && downloadedIds.has(idMatch[1])) {
+        console.log(`⏩ [已收录跳过] 文章 ID [${idMatch[1]}] 已存在于库中。`);
+        continue;
+      }
 
       try {
-        const extracted = await downloadSingleArticle(page, item);
+        const extracted = await downloadSingleArticle(page, item, downloadedIds);
+        if (!extracted) continue;
+
         currentId++;
         const formattedId = String(currentId).padStart(2, '0');
         const categoryName = getCategoryDisplayName(item.category);
@@ -481,7 +516,13 @@ export async function runStage2ArticleDownload() {
         fs.writeFileSync(targetPath, content, 'utf8');
         console.log(`✅ [落盘成功] [${formattedId}] ${refinedTitle} -> ${filename} (${content.length} 字符, 评论补充: ${extracted.authorComments.length}条)`);
 
-        downloadedRecords.push({
+        downloadedIds.add(item.url);
+        downloadedIds.add(extracted.sourceUrl);
+        if (idMatch) downloadedIds.add(idMatch[1]);
+        const actualIdMatch = extracted.sourceUrl.match(/(?:article|status)\/(\d+)/);
+        if (actualIdMatch) downloadedIds.add(actualIdMatch[1]);
+
+        successRecords.push({
           id: formattedId,
           title: refinedTitle,
           url: item.url,
@@ -494,41 +535,30 @@ export async function runStage2ArticleDownload() {
           authorCommentsCount: extracted.authorComments.length
         });
       } catch (err) {
-        console.error(`❌ [下载失败] ${item.url}:`, err.message);
+        console.error(`❌ [下载异常] ${item.url}:`, err.message);
       }
     }
   } finally {
     await page.close();
   }
 
-  // 保存节点 2 下载成果元数据
-  fs.writeFileSync(STAGE2_OUTPUT_FILE, JSON.stringify({
-    downloaded_at: new Date().toISOString(),
-    total_downloaded: downloadedRecords.length,
-    records: downloadedRecords
-  }, null, 2), 'utf8');
-
   // 刷新双索引
   console.log('\n🔄 正在刷新 workflows-doc 双索引...');
   try {
-    const updateScript = path.join('G:/x-expert/tools/update_workflows_index.mjs');
-    if (fs.existsSync(updateScript)) {
-      const { updateWorkflowsIndex } = await import(`file:///${updateScript.replace(/\\/g, '/')}`);
-      updateWorkflowsIndex();
-    }
+    updateWorkflowsIndex();
   } catch (e) {
     console.warn('⚠️ 索引更新提示:', e.message);
   }
 
   console.log('\n====================================================');
-  console.log(`🎉 [节点 2 全部下载完成] 共高保真落盘 ${downloadedRecords.length} 篇完整原文长文！`);
+  console.log(`🎉 [节点 2 串行下载全部完成] 本次成功下载入库 ${successRecords.length} 篇高质量长文！`);
   console.log('====================================================');
 
-  return downloadedRecords;
+  return successRecords;
 }
 
 if (process.argv[1]?.endsWith('stage2_download_articles.mjs')) {
-  runStage2ArticleDownload()
+  runStage2SequentialDownload()
     .then(() => process.exit(0))
     .catch((err) => {
       console.error('Fatal error in stage 2:', err);
