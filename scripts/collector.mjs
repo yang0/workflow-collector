@@ -169,6 +169,11 @@ async function main() {
   for (const item of newlyIngested) {
     console.log(`  [${item.id}] [${item.lang}] ${item.title}`);
   }
+
+  process.exit(0);
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error('Fatal error:', err);
+  process.exit(1);
+});
