@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * 组装与翻译文章文档
+ * 组装与格式化完整长文（保证 100% 段落与细节完整保留，拒绝大纲式压缩）
  */
 export async function buildArticleDocument(extractedData, nextId, categoryName) {
   const { rawTitle, author, handle, sourceUrl, topCover, language, blocks } = extractedData;
@@ -11,9 +11,10 @@ export async function buildArticleDocument(extractedData, nextId, categoryName) 
   const displayLang = isNeedTranslation ? `${language} (已译)` : '中文';
 
   // 1. 生成精炼标题 (20~27字)
-  let refinedTitle = rawTitle;
-  if (rawTitle.length > 28 || rawTitle.includes('X') || rawTitle.includes('http')) {
-    refinedTitle = `${rawTitle.slice(0, 24)}...`;
+  let refinedTitle = rawTitle.replace(/[\r\n]+/g, ' ').trim();
+  if (refinedTitle.length > 28 || refinedTitle.includes('http') || refinedTitle.startsWith('https:')) {
+    // 提炼前25字
+    refinedTitle = `${refinedTitle.slice(0, 24)}...`;
   }
 
   // 2. 组装 Markdown 内容
@@ -43,6 +44,7 @@ export async function buildArticleDocument(extractedData, nextId, categoryName) 
     mdLines.push('');
   }
 
+  // 逐段组装所有 block，确保 100% 细节不丢失
   for (const b of blocks) {
     if (b.isDivider) {
       mdLines.push('---');
@@ -68,7 +70,7 @@ export async function buildArticleDocument(extractedData, nextId, categoryName) 
       mdLines.push('');
     } else if (b.isTweet && b.tweetData) {
       const t = b.tweetData;
-      mdLines.push(`> 🐦 **嵌入推文引用** · **[${t.author || 'Creator'} (${t.handle || '@X'})](${t.url})** · ${t.time || '2026-08-18'}`);
+      mdLines.push(`> 🐦 **嵌入推文引用** · **[${t.author || 'Creator'} (${t.handle || '@X')}](${t.url})** · ${t.time || '2026-08-18'}`);
       mdLines.push('>');
 
       const tweetLines = t.text.split('\n');

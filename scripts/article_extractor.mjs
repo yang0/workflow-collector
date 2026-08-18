@@ -1,12 +1,13 @@
-const PLAYWRIGHT_CORE = 'file:///E:/projectHome/media-cli/grok/cli/node_modules/playwright-core/index.js';
+import pkg from 'file:///E:/projectHome/media-cli/grok/cli/node_modules/playwright-core/index.js';
+const { chromium } = pkg;
+
 const CDP_URL = 'http://127.0.0.1:9221';
 
 /**
- * 高保真提取 X 长文全视觉内容
+ * 高保真提取 X 长文全视觉内容（含全量滚动加载与 Thread 穿透）
  */
 export async function extractArticle(articleUrl) {
-  console.log(`\n📥 [高保真提取] 正在抓取文章: ${articleUrl}`);
-  const { chromium } = (await import(PLAYWRIGHT_CORE)).default;
+  console.log(`\n📥 [全量视觉提取] 正在抓取: ${articleUrl}`);
   const browser = await chromium.connectOverCDP(CDP_URL);
   const context = browser.contexts()[0] || await browser.newContext();
   const page = await context.newPage();
@@ -15,7 +16,20 @@ export async function extractArticle(articleUrl) {
     await page.goto(articleUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
     await page.waitForTimeout(4000);
 
-    // 1. 点击“显示原文”
+    // 1. 如果是 status 页面，检查是否嵌入了长文链接并跳转
+    if (articleUrl.includes('/status/')) {
+      const articleLink = await page.evaluate(() => {
+        const a = document.querySelector('a[href*="/article/"]');
+        return a ? a.href : null;
+      });
+      if (articleLink) {
+        console.log(`↪️ 发现嵌入的长文链接，正在跳转至长文页面: ${articleLink}`);
+        await page.goto(articleLink, { waitUntil: 'domcontentloaded', timeout: 35000 });
+        await page.waitForTimeout(4000);
+      }
+    }
+
+    // 2. 点击“显示原文”
     try {
       const origBtn = page.locator('button:has-text("显示原文"), span:has-text("显示原文")').first();
       if (await origBtn.count() > 0) {
@@ -24,7 +38,15 @@ export async function extractArticle(articleUrl) {
       }
     } catch (e) {}
 
-    // 2. 展开推文中的“显示更多”
+    // 3. 全局滚动，触发长文所有虚拟化 DOM 节点与懒加载图片
+    for (let s = 0; s < 18; s++) {
+      await page.evaluate(() => window.scrollBy(0, 1200));
+      await page.waitForTimeout(300);
+    }
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(1000);
+
+    // 4. 展开推文中的“显示更多”
     try {
       const showMoreBtns = page.locator('button:has-text("显示更多"), span:has-text("显示更多"), button:has-text("Show more"), span:has-text("Show more")');
       const count = await showMoreBtns.count();
@@ -34,7 +56,7 @@ export async function extractArticle(articleUrl) {
       if (count > 0) await page.waitForTimeout(1500);
     } catch (e) {}
 
-    // 3. 递归解析 DOM 树
+    // 5. 递归高保真解析 DOM 树（提取所有段落与格式）
     const parsed = await page.evaluate(() => {
       try {
         // 1. 标题
@@ -56,8 +78,7 @@ export async function extractArticle(articleUrl) {
         const topCover = coverImg ? coverImg.src : null;
 
         const editor = document.querySelector('[data-contents="true"]');
-        if (!editor) return { error: 'No editor found', rawTitle, author, handle };
-
+        
         function getFormattedMarkdown(node) {
           if (!node) return '';
           if (node.nodeType === Node.TEXT_NODE) return node.textContent;
@@ -102,7 +123,8 @@ export async function extractArticle(articleUrl) {
         }
 
         const blocks = [];
-        const children = Array.from(editor.children);
+        const container = editor || document.querySelector('article') || document.body;
+        const children = Array.from(container.children);
 
         for (let i = 0; i < children.length; i++) {
           const el = children[i];
@@ -111,9 +133,9 @@ export async function extractArticle(articleUrl) {
           const rawText = (el.innerText || '').trim();
 
           const isDivider = !!el.querySelector('[role="separator"]') || className.includes('divider');
-          const isH1 = className.includes('header-one') || !!el.querySelector('h1');
-          const isH2 = className.includes('header-two') || !!el.querySelector('h2');
-          const isH3 = className.includes('header-three') || !!el.querySelector('h3');
+          const isH1 = className.includes('header-one') || tag === 'H1' || !!el.querySelector('h1');
+          const isH2 = className.includes('header-two') || tag === 'H2' || !!el.querySelector('h2');
+          const isH3 = className.includes('header-three') || tag === 'H3' || !!el.querySelector('h3');
 
           const isUl = tag === 'UL' || className.includes('unorderedListItem') || className.includes('public-DraftStyleDefault-ul');
           const isOl = tag === 'OL' || className.includes('orderedListItem') || className.includes('public-DraftStyleDefault-ol');
@@ -168,7 +190,7 @@ export async function extractArticle(articleUrl) {
           }
 
           const formattedText = getFormattedMarkdown(el).trim();
-          const isNumberedSubhead = /^\d+\.\s+[A-Z]/.test(rawText) && rawText.length < 80;
+          const isNumberedSubhead = /^\d+\.\s+[A-Z\u4e00-\u9fa5\u3040-\u30ff]/.test(rawText) && rawText.length < 80;
           const isPromptBlock = rawText.startsWith('Main subject:') || rawText.startsWith('Location:') || rawText.startsWith('Visual Style:') || rawText.startsWith('[0-8s]') || rawText.startsWith('Edit @Video') || rawText.startsWith('@Image 1');
 
           blocks.push({

@@ -19,7 +19,8 @@ export async function queryGrokForWorkflows(promptItem) {
   console.log(`\n🤖 [Grok 检索] 正在向 Grok 发送查询: [${promptItem.langName} × ${promptItem.catName}]`);
   console.log(`💬 提示词: ${promptItem.prompt}`);
 
-  const { chromium } = (await import(PLAYWRIGHT_CORE)).default;
+  const pkg = (await import(PLAYWRIGHT_CORE)).default;
+  const { chromium } = pkg;
   const browser = await chromium.connectOverCDP(CDP_URL);
   const context = browser.contexts()[0] || await browser.newContext();
   const page = await context.newPage();
@@ -37,11 +38,11 @@ export async function queryGrokForWorkflows(promptItem) {
     await page.waitForTimeout(1000);
     await page.keyboard.press('Enter');
 
-    console.log('⏳ 提示词已发送，等待 Grok 深度搜索与完整生成（最长 45s）...');
+    console.log('⏳ 提示词已发送，等待 Grok 深度搜索与完整生成（最长 55s）...');
 
     // 轮询等待
     let waited = 0;
-    while (waited < 45000) {
+    while (waited < 55000) {
       await page.waitForTimeout(4000);
       waited += 4000;
 
@@ -56,27 +57,33 @@ export async function queryGrokForWorkflows(promptItem) {
 
       process.stdout.write(`\r  [已等待 ${waited / 1000}s] 思考中: ${isThinking} | 发现 X 链接数: ${linksCount}`);
 
-      if (!isThinking && waited >= 12000 && (linksCount > 0 || waited >= 35000)) {
+      if (!isThinking && waited >= 15000 && (linksCount > 0 || waited >= 45000)) {
         console.log('\n✓ Grok 生成完成！');
         break;
       }
     }
 
-    // 提取所有 X article 链接并严格清洗
+    // 提取所有 X 链接（包括 /article/ 与 /status/）并严格清洗
     const discoveredUrls = await page.evaluate(() => {
-      const links = Array.from(document.querySelectorAll('a[href*="/article/"]')).map(a => a.href);
+      const allLinks = Array.from(document.querySelectorAll('a')).map(a => a.href);
       const text = document.body.innerText || '';
-      
-      const allMatches = text.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/g) || [];
-      const linkMatches = links.map(l => {
-        const m = l.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/);
-        return m ? m[0] : null;
+
+      const articleMatches = text.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/g) || [];
+      const statusMatches = text.match(/https:\/\/x\.com\/[a-zA-Z0-9_]+\/status\/(\d+)/g) || [];
+
+      const domMatches = allLinks.map(l => {
+        const art = l.match(/https:\/\/x\.com\/(?:[^\s\n\/]+\/article|i\/article)\/(\d+)/);
+        if (art) return art[0];
+        const st = l.match(/https:\/\/x\.com\/[a-zA-Z0-9_]+\/status\/(\d+)/);
+        if (st) return st[0];
+        return null;
       }).filter(Boolean);
 
-      return [...new Set([...linkMatches, ...allMatches])];
+      const combined = [...new Set([...articleMatches, ...statusMatches, ...domMatches])];
+      return combined.filter(u => !u.includes('/i/grok') && !u.includes('/home') && !u.includes('/explore'));
     });
 
-    console.log(`\n🎉 [${promptItem.langName} × ${promptItem.catName}] 共提取到 ${discoveredUrls.length} 篇候选文章链接:`);
+    console.log(`\n🎉 [${promptItem.langName} × ${promptItem.catName}] 共提取到 ${discoveredUrls.length} 篇候选长文/工作流链接:`);
     for (const u of discoveredUrls) {
       console.log(`  🔗 ${u}`);
     }
