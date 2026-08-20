@@ -22,9 +22,13 @@ export async function runStage4GenerateReport(options = {}) {
     console.warn('⚠️ 双索引刷新警告:', e.message);
   }
 
-  // 2. 检查并确保 today/ 目录下的实战报告为最新
-  if (fs.existsSync(TODAY_REPORT_PATH)) {
-    console.log(`✅ [实战报告就绪] 当前工作流报告已保存至: ${TODAY_REPORT_PATH}`);
+  // 2. 生成今日实战工作流综合报告至 today/workflow-daily-report.md
+  console.log('📝 正在聚合最新实战工作流并生成今日实战报告...');
+  try {
+    const { generateDailyWorkflowReport } = await import('file:///G:/x-expert/tools/generate_daily_workflow_report.mjs');
+    generateDailyWorkflowReport();
+  } catch (e) {
+    console.warn('⚠️ 生成工作流日报警告:', e.message);
   }
 
   console.log('🎉 节点 4 报告生成与双索引同步完毕！');
